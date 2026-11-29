@@ -212,6 +212,13 @@ says how risky it is (regenerates / remove via app / review first), shows
 its biggest children and gives a copy-pastable command. Sizes are allocated
 bytes, hard links count once and other filesystems are never crossed.
 
+`guide`, MCP `disk_guide` and `largest_paths` skip cloud storage, File Provider,
+simulator device data and macOS dataless placeholders. A directory listing is
+limited to 32,768 entries and two seconds. Skipped or incomplete listings are
+reported in `unmeasured_paths`; totals are lower bounds. MCP clients can cancel
+a scan with `notifications/cancelled` and its `requestId`. A cancelled refresh
+does not replace the saved report.
+
 ```bash
 acari guide --category project-builds   # every item of one category
 acari guide --min-size 500MB --all      # smaller findings, no truncation

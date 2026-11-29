@@ -7,6 +7,10 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde_json::{Value, json};
 
@@ -58,49 +62,91 @@ impl Server {
             writeln!(writer, "{response}")?;
             writer.flush()
         };
+        let active = Mutex::new(HashMap::<String, Arc<AtomicBool>>::new());
         std::thread::scope(|scope| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
-            let worker = scope.spawn(|| -> std::io::Result<()> {
-                for line in rx {
-                    if let Some(response) = self.handle_line(&line) {
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<(Value, HashMap<String, Arc<AtomicBool>>)>(1);
+            let registry = &active;
+            let worker = scope.spawn(move || -> std::io::Result<()> {
+                for (request, flags) in rx {
+                    let response = self.handle_request(request, &flags);
+                    let mut active = registry.lock().unwrap();
+                    for key in flags.keys() {
+                        active.remove(key);
+                    }
+                    drop(active);
+                    if let Some(response) = response {
                         respond(response)?;
                     }
                 }
                 Ok(())
             });
-            for line in input.lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
-                let messages = request
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_else(|| std::slice::from_ref(&request));
-                if messages.iter().any(|msg| {
-                    msg["method"] == "tools/call"
-                        && msg.pointer("/params/name").and_then(Value::as_str) == Some("disk_guide")
-                }) {
-                    if tx.try_send(line).is_err() {
+            let read_result = (|| -> std::io::Result<()> {
+                for line in input.lines() {
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        if let Some(response) = self.handle_line(&line) {
+                            respond(response)?;
+                        }
+                        continue;
+                    };
+                    let messages = request
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_else(|| std::slice::from_ref(&request));
+                    let mut flags = HashMap::new();
+                    for msg in messages {
+                        if msg["method"] == "notifications/cancelled"
+                            && let Some(id) = msg.pointer("/params/requestId")
+                            && let Some(flag) = active.lock().unwrap().get(&id.to_string())
+                        {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        if msg["method"] == "tools/call"
+                            && matches!(
+                                msg.pointer("/params/name").and_then(Value::as_str),
+                                Some("disk_guide" | "largest_paths")
+                            )
+                            && let Some(id) = msg.get("id")
+                        {
+                            flags.insert(id.to_string(), Arc::new(AtomicBool::new(false)));
+                        }
+                    }
+                    if flags.is_empty() {
+                        if let Some(response) = self.handle_request(request, &flags) {
+                            respond(response)?;
+                        }
+                        continue;
+                    }
+                    let mut registered = active.lock().unwrap();
+                    if flags.keys().all(|k| !registered.contains_key(k))
+                        && tx.try_send((request.clone(), flags.clone())).is_ok()
+                    {
+                        registered.extend(flags);
+                    } else {
+                        drop(registered);
                         let mut errors: Vec<_> = messages
                             .iter()
                             .filter_map(|msg| msg.get("id"))
-                            .map(|id| error_response(id.clone(), -32000, "disk guide worker busy"))
+                            .map(|id| error_response(id.clone(), -32000, "scan worker busy"))
                             .collect();
-                        if !errors.is_empty() {
-                            if request.is_array() {
-                                respond(Value::Array(errors))?;
-                            } else {
-                                respond(errors.remove(0))?;
-                            }
+                        if request.is_array() {
+                            respond(Value::Array(errors))?;
+                        } else {
+                            respond(errors.remove(0))?;
                         }
                     }
-                } else if let Some(response) = self.handle_line(&line) {
-                    respond(response)?;
                 }
+                Ok(())
+            })();
+            for flag in active.lock().unwrap().values() {
+                flag.store(true, Ordering::Relaxed);
             }
             drop(tx);
+            read_result?;
             worker
                 .join()
                 .map_err(|_| std::io::Error::other("disk guide worker failed"))?
@@ -119,17 +165,29 @@ impl Server {
                 ));
             }
         };
+        self.handle_request(message, &HashMap::new())
+    }
+
+    fn handle_request(
+        &self,
+        message: Value,
+        flags: &HashMap<String, Arc<AtomicBool>>,
+    ) -> Option<Value> {
         if let Value::Array(batch) = message {
             let responses: Vec<Value> = batch
                 .into_iter()
-                .filter_map(|m| self.handle_message(m))
+                .filter_map(|m| self.handle_message(m, flags))
                 .collect();
             return (!responses.is_empty()).then_some(Value::Array(responses));
         }
-        self.handle_message(message)
+        self.handle_message(message, flags)
     }
 
-    fn handle_message(&self, message: Value) -> Option<Value> {
+    fn handle_message(
+        &self,
+        message: Value,
+        flags: &HashMap<String, Arc<AtomicBool>>,
+    ) -> Option<Value> {
         // Notifications (no id) never get a response, valid or not.
         let id = message.get("id").cloned()?;
         let Some(method) = message.get("method").and_then(Value::as_str) else {
@@ -144,7 +202,10 @@ impl Server {
             "initialize" => Ok(initialize_result(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-            "tools/call" => Ok(self.call_tool(&params)),
+            "tools/call" => Ok(self.call_tool(
+                &params,
+                flags.get(&id.to_string()).cloned().unwrap_or_default(),
+            )),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
         Some(match result {
@@ -153,7 +214,7 @@ impl Server {
         })
     }
 
-    fn call_tool(&self, params: &Value) -> Value {
+    fn call_tool(&self, params: &Value, cancel: Arc<AtomicBool>) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params
             .get("arguments")
@@ -161,8 +222,8 @@ impl Server {
             .unwrap_or_else(|| json!({}));
         let outcome = match name {
             "disk_status" => self.disk_status(),
-            "disk_guide" => self.disk_guide(&args),
-            "largest_paths" => largest_paths(&args),
+            "disk_guide" => self.disk_guide(&args, cancel),
+            "largest_paths" => largest_paths(&args, cancel),
             "list_targets" => Ok(list_targets()),
             "scan_targets" => self.scan_targets(&args),
             "clean_targets" => self.clean_targets(&args),
@@ -192,7 +253,10 @@ impl Server {
         Ok(value)
     }
 
-    fn disk_guide(&self, args: &Value) -> Result<Value, String> {
+    fn disk_guide(&self, args: &Value, cancel: Arc<AtomicBool>) -> Result<Value, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
         let refresh = args
             .get("refresh")
             .and_then(Value::as_bool)
@@ -226,7 +290,12 @@ impl Server {
                     show_progress: false,
                     ..GuideOptions::default()
                 };
-                let report = guide::build_report(&opts, &cfg, self.lang);
+                let report =
+                    guide::build_report_cancellable(&opts, &cfg, self.lang, cancel.clone())
+                        .ok_or("scan cancelled")?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("scan cancelled".into());
+                }
                 let _ = guide::save_report(&report);
                 (report, "fresh")
             }
@@ -497,36 +566,41 @@ fn compact_report(report: GuideReport, category: Option<Category>, lang: Languag
     report
 }
 
-fn largest_paths(args: &Value) -> Result<Value, String> {
+fn largest_paths(args: &Value, cancel: Arc<AtomicBool>) -> Result<Value, String> {
     let raw = args
         .get("path")
         .and_then(Value::as_str)
         .ok_or("pass `path`")?;
     let path = crate::domain::expand_tilde(raw);
-    if !path.is_dir() {
-        return Err(format!("not a directory: {}", path.display()));
-    }
     let top = args.get("top").and_then(Value::as_u64).unwrap_or(20) as usize;
     let min = args
         .get("min_size")
         .and_then(Value::as_str)
         .unwrap_or("100MB");
     let min_bytes = parse_human_size(min).ok_or_else(|| format!("invalid min_size: {min}"))?;
-    let data = explore::explore(
+    let data = explore::explore_cancellable(
         &[path],
         ExploreOptions {
             big_file_min: min_bytes.max(1),
             keep_dir_min: min_bytes,
             io_priority: target_config::load_config().scan.io_priority,
         },
+        cancel.clone(),
         |_| {},
     );
+    if cancel.load(Ordering::Relaxed) {
+        return Err("scan cancelled".into());
+    }
+    if data.roots.is_empty() && data.unmeasured_paths.is_empty() {
+        return Err(format!("not a readable directory: {raw}"));
+    }
     let mut dirs: Vec<(&PathBuf, u64)> = data.dirs.iter().map(|(p, s)| (p, s.bytes)).collect();
     dirs.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
     Ok(json!({
         "directories": dirs.iter().take(top).map(|(p, b)| json!({ "path": p, "bytes": b })).collect::<Vec<_>>(),
         "large_files": data.big_files.iter().take(top).map(|f| json!({ "path": f.path, "bytes": f.bytes })).collect::<Vec<_>>(),
         "scan_errors": data.errors,
+        "unmeasured_paths": data.unmeasured_paths,
         "note": "Directories aggregate their children (ancestors listed first). Same filesystem only.",
     }))
 }
@@ -632,6 +706,9 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         |_| {},
     );
     let bytes = data.dirs.get(&path).map_or(0, |s| s.bytes);
+    if !dry_run && data.errors != 0 {
+        return Err("refusing deletion after an incomplete build directory scan".into());
+    }
     let target = CleanTarget {
         name: "Project build".into(),
         path: path
@@ -663,6 +740,7 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         "dry_run": dry_run,
         "path": path,
         "kind": kind,
+        "unmeasured_paths": data.unmeasured_paths,
         "bytes": bytes,
         "freed": if dry_run {0} else {r.reclaimed_bytes},
         "errors": r.errors,

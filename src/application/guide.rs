@@ -117,6 +117,8 @@ pub struct GuideReport {
     pub next_steps: Vec<NextStep>,
     pub scan_errors: u64,
     #[serde(default)]
+    pub unmeasured_paths: std::collections::BTreeSet<PathBuf>,
+    #[serde(default)]
     pub denied_paths: std::collections::BTreeSet<PathBuf>,
     pub elapsed_secs: f64,
 }
@@ -185,6 +187,15 @@ fn known_targets(cfg: &TargetConfig) -> Vec<KnownTarget> {
 /// Run the exploration and assemble the report (no printing besides the
 /// optional progress line on stderr).
 pub fn build_report(opts: &GuideOptions, cfg: &TargetConfig, lang: Language) -> GuideReport {
+    build_report_cancellable(opts, cfg, lang, Default::default()).expect("uncancelled scan")
+}
+
+pub fn build_report_cancellable(
+    opts: &GuideOptions,
+    cfg: &TargetConfig,
+    lang: Language,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<GuideReport> {
     let started = Instant::now();
     let home = dirs::home_dir()
         .and_then(|h| h.canonicalize().ok())
@@ -204,7 +215,7 @@ pub fn build_report(opts: &GuideOptions, cfg: &TargetConfig, lang: Language) -> 
 
     let progress_enabled =
         opts.show_progress && !opts.background && std::io::stderr().is_terminal();
-    let data = explore::explore(
+    let data = explore::explore_cancellable(
         &roots,
         ExploreOptions {
             big_file_min: opts.min_bytes,
@@ -215,6 +226,7 @@ pub fn build_report(opts: &GuideOptions, cfg: &TargetConfig, lang: Language) -> 
                 cfg.scan.io_priority
             },
         },
+        cancel.clone(),
         |p: ExploreProgress| {
             if progress_enabled {
                 let label = match lang {
@@ -234,6 +246,9 @@ pub fn build_report(opts: &GuideOptions, cfg: &TargetConfig, lang: Language) -> 
         eprint!("\r\x1b[2K");
     }
 
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let known = known_dirs(&home);
     let insight_opts = InsightOptions {
         min_bytes: opts.min_bytes,
@@ -267,7 +282,7 @@ pub fn build_report(opts: &GuideOptions, cfg: &TargetConfig, lang: Language) -> 
             command: None,
         });
     }
-    report
+    Some(report)
 }
 
 fn explain_recurring(
@@ -515,6 +530,7 @@ fn assemble(
         next_steps,
         scan_errors: data.errors,
         denied_paths: data.denied_paths,
+        unmeasured_paths: data.unmeasured_paths,
         elapsed_secs: started.elapsed().as_secs_f64(),
     }
 }
@@ -879,6 +895,14 @@ pub fn render_text(report: &GuideReport, opts: &GuideOptions, lang: Language) ->
         }
     }
     if report.scan_errors > 0 {
+        for path in &report.unmeasured_paths {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(lang, "Não medido", "Not measured"),
+                path.display()
+            );
+        }
         for path in &report.denied_paths {
             let _ = writeln!(
                 out,

@@ -8,9 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use jwalk::{Parallelism, WalkDir};
 use rayon::ThreadPoolBuilder;
 
 use crate::config::target_config::IoPriority;
@@ -53,33 +53,125 @@ struct Own {
 pub fn explore(
     roots: &[PathBuf],
     opts: ExploreOptions,
+    progress: impl FnMut(ExploreProgress),
+) -> ExploreData {
+    explore_cancellable(roots, opts, Arc::default(), progress)
+}
+
+const MAX_ENTRIES: usize = 32_768;
+const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn protected(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "CloudStorage")
+        || path.ends_with("Library/Developer/CoreSimulator/Devices")
+        || path.ends_with("Library/Application Support/FileProvider")
+        || (path.ends_with("data")
+            && path
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|p| p.ends_with("CoreSimulator/Devices")))
+}
+
+fn dataless(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // SF_DATALESS from Darwin's sys/stat.h: reading may hydrate it.
+        meta.st_flags() & 0x4000_0000 != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+enum Entry {
+    Directory(Option<BuildKind>),
+    File(std::fs::Metadata, Option<Option<PathBuf>>),
+    Skipped,
+    Error(std::io::Error),
+}
+
+fn list_directory(
+    dir: &Path,
+    device: Option<u64>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> std::io::Result<Vec<(PathBuf, Entry)>> {
+    let mut result = Vec::new();
+    for (index, child) in std::fs::read_dir(dir)?.enumerate() {
+        if index >= MAX_ENTRIES || Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "directory budget exceeded",
+            ));
+        }
+        let child = child?;
+        let path = child.path();
+        let entry = if protected(&path) {
+            Entry::Skipped
+        } else {
+            match std::fs::symlink_metadata(&path) {
+                Err(error) => Entry::Error(error),
+                Ok(meta) if dataless(&meta) => Entry::Skipped,
+                Ok(meta) if meta.is_dir() && metadata_device(&meta) == device => {
+                    let name = child.file_name();
+                    let mut kind =
+                        BuildKind::detect(&name.to_string_lossy(), |m| dir.join(m).is_file());
+                    if name == "DerivedData" && path.join("Build").is_dir() {
+                        kind = Some(BuildKind::Swift);
+                    }
+                    Entry::Directory(kind)
+                }
+                Ok(meta) if meta.is_file() => {
+                    let repo = if child.file_name() == ".git" && meta.len() <= 8192 {
+                        linked_worktree_repo(&path)
+                    } else {
+                        None
+                    };
+                    Entry::File(meta, repo)
+                }
+                _ => continue,
+            }
+        };
+        result.push((path, entry));
+    }
+    Ok(result)
+}
+
+pub fn explore_cancellable(
+    roots: &[PathBuf],
+    opts: ExploreOptions,
+    cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(ExploreProgress),
 ) -> ExploreData {
     let mut data = ExploreData::default();
     let mut own: HashMap<PathBuf, Own> = HashMap::new();
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut seen_inodes = HashSet::new();
     let mut counter = ExploreProgress::default();
-
-    let threads = match opts.io_priority {
-        IoPriority::High => std::thread::available_parallelism().map_or(4, usize::from),
-        IoPriority::Normal => {
-            (std::thread::available_parallelism().map_or(4, usize::from) / 2).max(1)
-        }
-        IoPriority::Low => 1,
-    };
-    // Dedicated pool: see ADR 003 (jwalk on the global pool can stop early).
-    let pool = Arc::new(
+    // A blocked OS read cannot be interrupted portably. Keep a bounded process-wide
+    // pool so abandoning a request never waits for that syscall or leaks new threads.
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
         ThreadPoolBuilder::new()
-            .num_threads(threads)
+            .num_threads(4)
             .thread_name(|i| format!("acari-explore-{i}"))
             .build()
-            .expect("build explore pool"),
-    );
-
+            .expect("explore I/O pool")
+    });
     // Canonicalise and sort shallowest first so a parent given after its
     // child still wins and the child is not walked twice.
     let mut canonical: Vec<PathBuf> = Vec::new();
     for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            return data;
+        }
+        if root.ancestors().any(protected) {
+            data.unmeasured_paths.insert(root.clone());
+            data.errors += 1;
+            continue;
+        }
         match root.canonicalize() {
             Ok(root) => canonical.push(root),
             Err(err) => {
@@ -93,6 +185,15 @@ pub fn explore(
     canonical.sort_by_key(|r| r.components().count());
 
     for root in canonical {
+        if root.ancestors().any(protected)
+            || root
+                .ancestors()
+                .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| dataless(&m)))
+        {
+            data.unmeasured_paths.insert(root);
+            data.errors += 1;
+            continue;
+        }
         if !root.is_dir()
             || data
                 .roots
@@ -105,129 +206,123 @@ pub fn explore(
         own.entry(root.clone()).or_default();
         let root_dev = device_of(&root);
 
-        let walker = WalkDir::new(&root)
-            .follow_links(false)
-            .skip_hidden(false)
-            .parallelism(Parallelism::RayonExistingPool {
-                pool: Arc::clone(&pool),
-                busy_timeout: None,
-            })
-            .process_read_dir(move |_, _, _, children| {
-                // Stay on the root's filesystem: mounted disks, network
-                // shares and FUSE mounts are not part of this volume.
-                for child in children.iter_mut().flatten() {
-                    if child.file_type.is_dir()
-                        && let (Some(root_dev), Ok(meta)) = (root_dev, child.metadata())
-                        && metadata_device(&meta) != Some(root_dev)
-                    {
-                        child.read_children = None;
+        let parallelism = match opts.io_priority {
+            IoPriority::Low => 1,
+            IoPriority::Normal => 2,
+            IoPriority::High => 4,
+        };
+        let mut pending = vec![root.clone()];
+        let mut in_flight = std::collections::VecDeque::new();
+        while !pending.is_empty() || !in_flight.is_empty() {
+            if cancel.load(Ordering::Relaxed) {
+                return data;
+            }
+            while in_flight.len() < parallelism
+                && let Some(dir) = pending.pop()
+            {
+                let (send, recv) = std::sync::mpsc::sync_channel(1);
+                let deadline = Instant::now() + DIRECTORY_TIMEOUT;
+                let path = dir.clone();
+                let flag = cancel.clone();
+                pool.spawn(move || {
+                    if !flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                        let _ = send.send(list_directory(&path, root_dev, deadline, &flag));
                     }
+                });
+                in_flight.push_back((dir, deadline, recv));
+            }
+            let (dir, deadline, recv) = in_flight.pop_front().expect("scheduled directory");
+            let entries = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return data;
                 }
-            });
-
-        for entry in walker {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    data.errors = data.errors.saturating_add(1);
-                    if err
-                        .io_error()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-                        && let Some(path) = err.path()
-                    {
-                        data.denied_paths.insert(path.to_owned());
+                match recv.recv_timeout(Duration::from_millis(25)) {
+                    Ok(Ok(entries)) => break entries,
+                    Ok(Err(error)) => {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            data.denied_paths.insert(dir.clone());
+                        }
+                        data.unmeasured_paths.insert(dir.clone());
+                        data.errors += 1;
+                        break Vec::new();
                     }
-                    continue;
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        if Instant::now() < deadline =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        data.unmeasured_paths.insert(dir.clone());
+                        data.errors += 1;
+                        break Vec::new();
+                    }
                 }
             };
-            counter.entries = counter.entries.saturating_add(1);
-            let file_type = entry.file_type();
-            let path = entry.path();
-
-            if file_type.is_dir() {
-                if let Some(err) = entry
-                    .read_children
-                    .as_ref()
-                    .and_then(|children| children.error())
-                {
-                    data.errors += 1;
-                    if err
-                        .io_error()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-                    {
-                        data.denied_paths.insert(path.clone());
-                    }
+            for (path, entry) in entries {
+                if cancel.load(Ordering::Relaxed) {
+                    return data;
                 }
-                if root_dev.is_some() && entry.read_children.is_none() && entry.depth > 0 {
-                    // Different filesystem: skipped on purpose.
+                counter.entries += 1;
+                let meta = match entry {
+                    Entry::Skipped => {
+                        data.unmeasured_paths.insert(path);
+                        data.errors += 1;
+                        continue;
+                    }
+                    Entry::Error(error) => {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            data.denied_paths.insert(path.clone());
+                        }
+                        data.unmeasured_paths.insert(path);
+                        data.errors += 1;
+                        continue;
+                    }
+                    Entry::Directory(kind) => {
+                        if let Some(kind) = kind {
+                            data.build_dirs.push(BuildDir {
+                                path: path.clone(),
+                                kind,
+                            });
+                        }
+                        own.entry(path.clone()).or_default();
+                        pending.push(path);
+                        continue;
+                    }
+                    Entry::File(meta, repo) => {
+                        if let Some(main_repo) = repo {
+                            data.worktrees.push(Worktree {
+                                path: dir.clone(),
+                                main_repo,
+                            });
+                        }
+                        meta
+                    }
+                };
+                if let Some(key) = hard_link_key(&meta)
+                    && !seen_inodes.insert(key)
+                {
                     continue;
                 }
-                own.entry(path.clone()).or_default();
-                let name = entry.file_name.to_string_lossy();
-                if let Some(parent) = path.parent()
-                    && let Some(kind) =
-                        BuildKind::detect(&name, |marker| parent.join(marker).is_file())
-                {
-                    data.build_dirs.push(BuildDir {
-                        path: path.clone(),
-                        kind,
-                    });
-                } else if name == "DerivedData" && path.join("Build").is_dir() {
-                    data.build_dirs.push(BuildDir {
-                        path: path.clone(),
-                        kind: BuildKind::Swift,
+                let bytes = allocated_size(&meta);
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                let slot = own.entry(dir.clone()).or_default();
+                slot.bytes = slot.bytes.saturating_add(bytes);
+                slot.files = slot.files.saturating_add(1);
+                slot.newest = slot.newest.max(modified);
+                if bytes >= opts.big_file_min {
+                    data.big_files.push(BigFile {
+                        path,
+                        bytes,
+                        modified,
                     });
                 }
-                continue;
+                counter.bytes = counter.bytes.saturating_add(bytes);
             }
-            if !file_type.is_file() {
-                continue;
-            }
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(err) => {
-                    data.errors = data.errors.saturating_add(1);
-                    if err
-                        .io_error()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-                    {
-                        data.denied_paths.insert(path);
-                    }
-                    continue;
-                }
-            };
-            if entry.file_name == ".git"
-                && let Some(main_repo) = linked_worktree_repo(&path)
-            {
-                data.worktrees.push(Worktree {
-                    path: entry.parent_path().to_path_buf(),
-                    main_repo,
-                });
-            }
-            if let Some(key) = hard_link_key(&meta)
-                && !seen_inodes.insert(key)
-            {
-                continue;
-            }
-            let bytes = allocated_size(&meta);
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            let slot = own.entry(entry.parent_path().to_path_buf()).or_default();
-            slot.bytes = slot.bytes.saturating_add(bytes);
-            slot.files = slot.files.saturating_add(1);
-            slot.newest = slot.newest.max(modified);
-            if bytes >= opts.big_file_min {
-                data.big_files.push(BigFile {
-                    path,
-                    bytes,
-                    modified,
-                });
-            }
-            counter.bytes = counter.bytes.saturating_add(bytes);
-            if counter.entries.is_multiple_of(20_000) {
+            if counter.entries > 0 {
                 progress(counter);
             }
         }
@@ -378,6 +473,43 @@ mod tests {
             keep_dir_min: 0,
             io_priority: IoPriority::Low,
         }
+    }
+
+    #[test]
+    fn prunes_simulator_and_cloud_roots_before_descending() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let devices = root.join("Library/Developer/CoreSimulator/Devices");
+        let data = devices.join("UDID/data");
+        let cloud = root.join("Library/CloudStorage");
+        let provider = root.join("Library/Application Support/FileProvider");
+        for child in [&data.join("Library/CloudStorage/uuid"), &cloud, &provider] {
+            write(&child.join("large"), 400_000);
+        }
+        write(&root.join("normal"), 400_000);
+        let result = explore(std::slice::from_ref(&root), opts(), |_| {});
+        assert_eq!(result.dirs[&root].files, 1);
+        assert_eq!(result.big_files[0].path, root.join("normal"));
+        assert_eq!(result.unmeasured_paths, [devices, cloud, provider].into());
+        assert!(!result.dirs.contains_key(&data));
+        let direct = explore(std::slice::from_ref(&data), opts(), |_| {});
+        assert!(direct.unmeasured_paths.contains(&data));
+        assert!(direct.big_files.is_empty());
+    }
+
+    #[test]
+    fn cancelling_an_active_walk_skips_remaining_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        for i in 0..32 {
+            write(&temp.path().join(format!("{i}/large")), 400_000);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let result = explore_cancellable(&[temp.path().into()], opts(), cancelled.clone(), |p| {
+            if p.bytes > 0 {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(result.big_files.len(), 1);
     }
 
     #[test]

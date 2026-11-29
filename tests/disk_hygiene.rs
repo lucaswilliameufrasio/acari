@@ -47,7 +47,7 @@ mod unix {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let mut line = String::new();
                 output.read_line(&mut line).unwrap();
                 tx.send(serde_json::from_str::<serde_json::Value>(&line).unwrap())
@@ -67,7 +67,19 @@ mod unix {
                 .unwrap();
             assert_eq!(response["id"], id);
         }
+        writeln!(input, r#"{{"method":"notifications/cancelled","params":{{"requestId":1,"reason":"client cancelled refresh"}}}}"#).unwrap();
+        writeln!(input, r#"{{"id":4,"method":"ping"}}"#).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap()["id"], 4);
         drop(release);
+        let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response.to_string().contains("scan cancelled"));
+        use std::os::unix::fs::FileTypeExt;
+        assert!(
+            fifo.metadata().unwrap().file_type().is_fifo(),
+            "cancelled scan must not replace the saved report"
+        );
         drop(input);
         reader.join().unwrap();
         assert!(child.wait().unwrap().success());

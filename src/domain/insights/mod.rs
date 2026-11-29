@@ -146,6 +146,7 @@ pub struct ExploreData {
     /// a main repository's `worktrees/` folder).
     pub worktrees: Vec<Worktree>,
     pub errors: u64,
+    pub unmeasured_paths: std::collections::BTreeSet<PathBuf>,
     pub denied_paths: std::collections::BTreeSet<PathBuf>,
 }
 
@@ -854,6 +855,7 @@ mod tests {
             worktrees: Vec::new(),
             errors: 0,
             denied_paths: Default::default(),
+            unmeasured_paths: Default::default(),
         };
         let known = KnownDirs {
             home: home.clone(),
