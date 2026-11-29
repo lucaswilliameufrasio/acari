@@ -274,11 +274,14 @@ impl Server {
             })?),
             None => None,
         };
-        let saved = guide::load_saved_report();
+        let saved = if refresh {
+            None
+        } else {
+            guide::load_saved_report()
+        };
         let (report, source) = match saved {
             Some(report)
-                if !refresh
-                    && report.min_bytes.is_some()
+                if report.min_bytes.is_some()
                     && guide::report_age_days(&report) <= max_age
                     && !history_newer_than_report() =>
             {
