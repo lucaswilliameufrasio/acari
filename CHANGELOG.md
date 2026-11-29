@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0] - 2026-11-29
+
+### Breaking Changes
+
+- [**breaking**] Add unprivileged disk cleanup and space checks
+
+### Bug Fixes
+
+- Bound disk scans and skip cloud provider directories
 ## [0.12.0] - 2026-11-09
 
 ### Bug Fixes
@@ -11,10 +20,15 @@ All notable changes to this project will be documented in this file.
 - Read volume usage for a path on Windows
 - Address review findings in mcp, explore and alert samples
 
+### Chores
+
+- Prepare for v0.12.0
+
 ### Documentation
 
 - Document acari guide and setup as the starting point
 - Document check, setup steps, alerts and the MCP server
+- Regenerate third-party licenses for v0.12.0
 
 ### Features
 
