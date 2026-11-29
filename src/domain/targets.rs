@@ -324,16 +324,6 @@ pub const OS_CACHES: &[CleanTarget] = &[
         origin: TargetOrigin::Builtin,
     },
     CleanTarget {
-        name: Cow::Borrowed("iOS DeviceSupport"),
-        path: Cow::Borrowed("~/Library/Developer/Xcode/iOS DeviceSupport"),
-        description: Cow::Borrowed("Device debug symbols"),
-        command: &[],
-        requires_sudo: false,
-        dangerous: false,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
         name: Cow::Borrowed("Firefox Cache"),
         path: Cow::Borrowed("~/Library/Caches/Firefox"),
         description: Cow::Borrowed("Browser cache"),
@@ -367,16 +357,6 @@ pub const OS_CACHES: &[CleanTarget] = &[
         name: Cow::Borrowed("Brave Cache"),
         path: Cow::Borrowed("~/Library/Caches/BraveSoftware/Brave-Browser"),
         description: Cow::Borrowed("Brave browser cache"),
-        command: &[],
-        requires_sudo: false,
-        dangerous: false,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
-        name: Cow::Borrowed("Xcode Archives"),
-        path: Cow::Borrowed("~/Library/Developer/Xcode/Archives"),
-        description: Cow::Borrowed("Archived app builds"),
         command: &[],
         requires_sudo: false,
         dangerous: false,
@@ -424,16 +404,6 @@ pub const OS_CACHES: &[CleanTarget] = &[
         origin: TargetOrigin::Builtin,
     },
     CleanTarget {
-        name: Cow::Borrowed("iOS Simulator Runtimes"),
-        path: Cow::Borrowed("/Library/Developer/CoreSimulator/Images"),
-        description: Cow::Borrowed("Simulator OS runtime images"),
-        command: &[],
-        requires_sudo: false,
-        dangerous: false,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
         name: Cow::Borrowed("CocoaPods Cache"),
         path: Cow::Borrowed("~/Library/Caches/CocoaPods"),
         description: Cow::Borrowed("CocoaPods pod downloads"),
@@ -460,20 +430,6 @@ pub const OS_CACHES: &[CleanTarget] = &[
         command: &[],
         requires_sudo: false,
         dangerous: false,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
-        name: Cow::Borrowed("iOS Simulators Reset"),
-        path: Cow::Borrowed(""),
-        description: Cow::Borrowed("Shut down and erase all simulator devices and their data"),
-        command: &[
-            "sh",
-            "-c",
-            "xcrun simctl shutdown all 2>/dev/null; xcrun simctl erase all",
-        ],
-        requires_sudo: false,
-        dangerous: true,
         delete_entire: false,
         origin: TargetOrigin::Builtin,
     },
@@ -550,36 +506,11 @@ pub const OS_CACHES: &[CleanTarget] = &[
     CleanTarget {
         name: Cow::Borrowed("Time Machine Local Snapshots"),
         path: Cow::Borrowed(""),
-        description: Cow::Borrowed("APFS local Time Machine snapshots (may require sudo)"),
-        command: &[
-            "sudo",
-            "sh",
-            "-c",
-            "if tmutil listlocalsnapshots / 2>/dev/null | grep -qE \"com.apple.TimeMachine|localhost\"; then tmutil deletelocalsnapshots /; fi",
-        ],
-        requires_sudo: true,
-        dangerous: true,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
-        name: Cow::Borrowed("Docker System Prune"),
-        path: Cow::Borrowed(""),
-        description: Cow::Borrowed("Remove all unused Docker containers, images, and build cache"),
-        command: &["docker", "system", "prune", "-a", "--force"],
-        requires_sudo: false,
-        dangerous: true,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
-        name: Cow::Borrowed("Docker Volumes Prune"),
-        path: Cow::Borrowed(""),
         description: Cow::Borrowed(
-            "Remove all unused Docker volumes, including named volumes (data loss)",
+            "Time Machine snapshot thinning requires administrator review; install pending updates to release update snapshots.",
         ),
-        command: &["docker", "volume", "prune", "--all", "--force"],
-        requires_sudo: false,
+        command: &["tmutil", "thinlocalsnapshots", "/", "10000000000", "4"],
+        requires_sudo: true,
         dangerous: true,
         delete_entire: false,
         origin: TargetOrigin::Builtin,
@@ -793,28 +724,6 @@ pub const OS_CACHES: &[CleanTarget] = &[
         origin: TargetOrigin::Builtin,
     },
     CleanTarget {
-        name: Cow::Borrowed("Docker System Prune"),
-        path: Cow::Borrowed(""),
-        description: Cow::Borrowed("Remove all unused Docker containers, images, and build cache"),
-        command: &["docker", "system", "prune", "-a", "--force"],
-        requires_sudo: false,
-        dangerous: true,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
-        name: Cow::Borrowed("Docker Volumes Prune"),
-        path: Cow::Borrowed(""),
-        description: Cow::Borrowed(
-            "Remove all unused Docker volumes, including named volumes (data loss)",
-        ),
-        command: &["docker", "volume", "prune", "--all", "--force"],
-        requires_sudo: false,
-        dangerous: true,
-        delete_entire: false,
-        origin: TargetOrigin::Builtin,
-    },
-    CleanTarget {
         name: Cow::Borrowed("Docker Builder Prune"),
         path: Cow::Borrowed(""),
         description: Cow::Borrowed("Remove unused cache from all Docker Buildx builders"),
@@ -1017,18 +926,12 @@ mod tests {
             ],
             &[],
         );
-        assert_eq!(targets.len(), 3);
+        assert_eq!(targets.len(), 1);
         assert!(
             targets
                 .iter()
                 .all(|target| target.is_command() && target.dangerous)
         );
         assert!(targets.iter().all(|target| target.path.is_empty()));
-        let volume_prune = targets
-            .iter()
-            .find(|target| target.name == "Docker Volumes Prune")
-            .expect("volume prune target exists");
-        assert!(volume_prune.command.contains(&"--all"));
-        assert!(volume_prune.command.contains(&"--force"));
     }
 }

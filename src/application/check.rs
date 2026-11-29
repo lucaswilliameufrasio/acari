@@ -39,6 +39,8 @@ pub struct CheckResult {
     pub report_age_days: Option<u64>,
     /// Biggest areas from the saved report, e.g. "Games 292 GB".
     pub highlights: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_error: Option<String>,
     /// Space that regenerates on its own, from the saved report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regenerable: Option<u64>,
@@ -66,18 +68,49 @@ fn tr(lang: Language, pt: &'static str, en: &'static str) -> &'static str {
 /// Measure, evaluate and record a sample. `None` when the volume cannot be
 /// read.
 pub fn measure(cfg: &TargetConfig) -> Option<CheckResult> {
-    let path = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    measure_at(cfg, None)
+}
+
+fn volume_file(path: &std::path::Path, name: &str) -> String {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let dev = crate::infrastructure::explore::device_of(path);
+    if dev == crate::infrastructure::explore::device_of(&home) {
+        return name.into();
+    }
+    format!("volume-{}-{name}", dev.unwrap_or_default())
+}
+
+fn measure_at(cfg: &TargetConfig, requested: Option<&std::path::Path>) -> Option<CheckResult> {
+    let path = match requested {
+        Some(p) => p.canonicalize().ok()?,
+        None => dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
+    };
     let (total, used, free) = df::volume_usage(&path)?;
     let now = now_secs();
-    let mut samples: Vec<Sample> = state::read_json(SAMPLES_FILE).unwrap_or_default();
-    let status = alerts::evaluate(total, used, free, &samples, now, &cfg.alerts);
-    alerts::push_sample(&mut samples, Sample { at: now, free });
-    let _ = state::write_json(SAMPLES_FILE, &samples);
-
-    let report = guide::load_saved_report();
+    let path_samples = state::path_of(&volume_file(&path, SAMPLES_FILE));
+    let status = state::with_file_lock(&path_samples, || {
+        let mut samples: Vec<Sample> = state::try_read_json_at(&path_samples)?.unwrap_or_default();
+        let status = alerts::evaluate(total, used, free, &samples, now, &cfg.alerts);
+        alerts::push_sample(&mut samples, Sample { at: now, free });
+        state::write_json_at(&path_samples, &samples)?;
+        Ok(status)
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("acari: {}: {err}", path_samples.display());
+        alerts::evaluate(total, used, free, &[], now, &cfg.alerts)
+    });
+    let report_path = state::path_of(&volume_file(&path, guide::SAVED_REPORT));
+    let (report, report_error) = match state::try_read_json_at(&report_path) {
+        Ok(report) => (report, None),
+        Err(e) => (
+            None,
+            Some(format!("{}: {e}; acari guide", report_path.display())),
+        ),
+    };
     Some(CheckResult {
         path,
         status,
+        report_error,
         report_age_days: report.as_ref().map(guide::report_age_days),
         highlights: report.as_ref().map(highlights).unwrap_or_default(),
         regenerable: report.as_ref().map(|r| r.totals.safe),
@@ -141,6 +174,9 @@ pub fn headline(r: &CheckResult, lang: Language) -> String {
 }
 
 fn report_line(r: &CheckResult, lang: Language) -> Option<String> {
+    if let Some(err) = &r.report_error {
+        return Some(err.clone());
+    }
     let age = r.report_age_days?;
     let when = match (age, lang) {
         (0, Language::Portuguese) => "de hoje".to_string(),
@@ -221,8 +257,16 @@ fn should_notify(prev: &NotifyState, level: AlertLevel, now: u64) -> bool {
 /// Entry point for the CLI. Always succeeds for hook/notify modes so a
 /// broken check never breaks an agent session or a timer.
 pub fn run_check(mode: CheckMode, lang: Language) -> anyhow::Result<()> {
+    run_check_at(mode, lang, None)
+}
+
+pub fn run_check_at(
+    mode: CheckMode,
+    lang: Language,
+    path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     let cfg = target_config::load_config();
-    let Some(result) = measure(&cfg) else {
+    let Some(result) = measure_at(&cfg, path) else {
         if matches!(mode, CheckMode::Human | CheckMode::Json) {
             anyhow::bail!("could not read disk usage");
         }
@@ -231,7 +275,8 @@ pub fn run_check(mode: CheckMode, lang: Language) -> anyhow::Result<()> {
     match mode {
         CheckMode::Notify => {
             let now = now_secs();
-            let prev: NotifyState = state::read_json(NOTIFY_FILE).unwrap_or_default();
+            let notify_file = volume_file(&result.path, NOTIFY_FILE);
+            let prev: NotifyState = state::read_json(&notify_file).unwrap_or_default();
             let level = result.status.level;
             if should_notify(&prev, level, now) {
                 let body = render(&result, CheckMode::Notify, lang).unwrap_or_default();
@@ -243,7 +288,7 @@ pub fn run_check(mode: CheckMode, lang: Language) -> anyhow::Result<()> {
                 match notify::send("acari", &body, urgency) {
                     Ok(()) => {
                         let _ = state::write_json(
-                            NOTIFY_FILE,
+                            &notify_file,
                             &NotifyState {
                                 last_at: now,
                                 last_level: Some(level),
@@ -253,7 +298,7 @@ pub fn run_check(mode: CheckMode, lang: Language) -> anyhow::Result<()> {
                     Err(e) => eprintln!("acari: notification failed: {e}"),
                 }
             } else if level == AlertLevel::Ok && prev.last_level.is_some() {
-                let _ = state::write_json(NOTIFY_FILE, &NotifyState::default());
+                let _ = state::write_json(&notify_file, &NotifyState::default());
             }
         }
         _ => {
@@ -285,6 +330,7 @@ mod tests {
                 &AlertThresholds::default(),
             ),
             report_age_days: Some(1),
+            report_error: None,
             highlights: vec!["Games 292 GB".into()],
             regenerable: Some(134 * GB),
         }

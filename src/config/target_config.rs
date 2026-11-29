@@ -2,23 +2,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
-#[cfg(unix)]
-fn set_restrictive_permissions(path: &PathBuf) {
-    if let Ok(meta) = fs::metadata(path) {
-        let mut perms = meta.permissions();
-        perms.set_mode(0o600);
-        let _ = fs::set_permissions(path, perms);
-    }
-}
-
-#[cfg(not(unix))]
-fn set_restrictive_permissions(_path: &std::path::Path) {
-    // Windows: no-op, file permissions are handled by the OS ACL model
-}
-
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -386,10 +369,14 @@ pub fn config_path() -> PathBuf {
 
 pub fn load_config() -> TargetConfig {
     let path = config_path();
+    load_config_at(&path)
+}
+
+fn load_config_at(path: &std::path::Path) -> TargetConfig {
     if !path.exists() {
         return TargetConfig::default();
     }
-    let content = match fs::read_to_string(&path) {
+    let content = match fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
@@ -400,8 +387,20 @@ pub fn load_config() -> TargetConfig {
             return TargetConfig::default();
         }
     };
-    match toml::from_str(&content) {
-        Ok(cfg) => cfg,
+    match toml::from_str::<TargetConfig>(&content) {
+        Ok(mut cfg) => {
+            let mut fixture = TargetConfig::default();
+            fixture.project_scan.patterns = vec![".bar".into(), ".baz".into()];
+            // Match the entire serialized fixture, including formatting. Don't
+            // rewrite edited configs or discard unrecognized TOML fields.
+            if toml::to_string_pretty(&fixture).is_ok_and(|s| s == content) {
+                cfg.project_scan.patterns.clear();
+                if let Err(err) = save_config_at(&cfg, path) {
+                    eprintln!("acari: could not migrate {}: {err}", path.display());
+                }
+            }
+            cfg
+        }
         Err(e) => {
             eprintln!(
                 "warning: invalid TOML in {}: {}. Using defaults.",
@@ -414,13 +413,27 @@ pub fn load_config() -> TargetConfig {
 }
 
 pub fn save_config(config: &TargetConfig) -> Result<()> {
-    let path = config_path();
+    save_config_at(config, &config_path())
+}
+
+pub(crate) fn save_config_at(config: &TargetConfig, path: &std::path::Path) -> Result<()> {
+    let resolved;
+    let path = if path.is_symlink() {
+        resolved = path.canonicalize()?;
+        resolved.as_path()
+    } else {
+        path
+    };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("Failed to create config directory")?;
     }
     let content = toml::to_string_pretty(config).context("Failed to serialize config")?;
-    fs::write(&path, content).context("Failed to write config file")?;
-    set_restrictive_permissions(&path);
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(
+        path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+    )?;
+    file.write_all(content.as_bytes())?;
+    file.persist(path).context("Failed to write config file")?;
     Ok(())
 }
 
@@ -495,6 +508,23 @@ pub fn format_modified_time() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_exact_leaked_test_fixture_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = TargetConfig::default();
+        cfg.project_scan.patterns = vec![".bar".into(), ".baz".into()];
+        save_config_at(&cfg, &path).unwrap();
+        assert!(load_config_at(&path).project_scan.patterns.is_empty());
+        assert!(!fs::read_to_string(&path).unwrap().contains(".baz"));
+        cfg.project_scan.roots.push("/my/projects".into());
+        save_config_at(&cfg, &path).unwrap();
+        assert_eq!(
+            load_config_at(&path).project_scan.patterns,
+            cfg.project_scan.patterns
+        );
+    }
 
     #[test]
     fn add_duplicate_returns_false() {

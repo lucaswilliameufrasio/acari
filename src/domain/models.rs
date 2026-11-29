@@ -20,6 +20,15 @@ pub struct CleanTarget {
 }
 
 impl CleanTarget {
+    /// Legacy command results may contain the scan estimate; only these
+    /// parsers read a reclaimed size from the command itself.
+    pub fn has_measured_cleanup(&self) -> bool {
+        !self.is_command()
+            || matches!(
+                self.name.as_ref(),
+                "Docker Volumes Prune" | "Docker Builder Prune"
+            )
+    }
     pub fn is_command(&self) -> bool {
         !self.command.is_empty()
     }

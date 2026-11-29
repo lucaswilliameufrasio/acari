@@ -10,11 +10,13 @@ use crate::infrastructure::exec;
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DOCKER_VOLUME_PRUNE_TARGET: &str = "Docker Volumes Prune";
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct RemovalOutcome {
     reclaimed_bytes: u64,
     removed_entries: u64,
     complete: bool,
+    failed_paths: Vec<PathBuf>,
+    failed_bytes: u64,
 }
 
 impl RemovalOutcome {
@@ -23,6 +25,7 @@ impl RemovalOutcome {
             reclaimed_bytes,
             removed_entries,
             complete: true,
+            ..Default::default()
         }
     }
 
@@ -32,6 +35,42 @@ impl RemovalOutcome {
             ..self
         }
     }
+
+    fn record_failure(&mut self, path: &Path, bytes: u64) {
+        self.complete = false;
+        self.failed_paths.push(path.to_owned());
+        self.failed_bytes = self.failed_bytes.saturating_add(bytes);
+    }
+}
+
+/// Only relax a directory *inside* the selected target. Never chmod
+/// through a symlink, or change the parent of the target itself.
+fn remove_with_retry(
+    path: &Path,
+    root: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let result = remove(path);
+    #[cfg(unix)]
+    if result
+        .as_ref()
+        .is_err_and(|e| e.raw_os_error() == Some(libc::EACCES))
+        && let Some(parent) = path.parent().filter(|p| p.starts_with(root))
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        let mode = dir.metadata()?.permissions().mode();
+        if mode & 0o200 == 0 {
+            dir.set_permissions(fs::Permissions::from_mode(mode | 0o200))?;
+        }
+        return remove(path);
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    result
 }
 
 fn command_timeout() -> Duration {
@@ -98,8 +137,10 @@ fn remove_directory_contents(
             return outcome.failed();
         }
         if is_post_order {
-            if (remove_root || current != path) && fs::remove_dir(&current).is_err() {
-                return outcome.failed();
+            if (remove_root || current != path)
+                && remove_with_retry(&current, path, |p| fs::remove_dir(p)).is_err()
+            {
+                outcome.record_failure(&current, 0);
             }
             continue;
         }
@@ -107,7 +148,10 @@ fn remove_directory_contents(
         stack.push((current.clone(), true));
         let entries = match fs::read_dir(&current) {
             Ok(entries) => entries,
-            Err(_) => return outcome.failed(),
+            Err(_) => {
+                outcome.record_failure(&current, 0);
+                continue;
+            }
         };
         for entry in entries {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -115,12 +159,18 @@ fn remove_directory_contents(
             }
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => return outcome.failed(),
+                Err(_) => {
+                    outcome.record_failure(&current, 0);
+                    continue;
+                }
             };
             let child = entry.path();
             let child_metadata = match fs::symlink_metadata(&child) {
                 Ok(metadata) => metadata,
-                Err(_) => return outcome.failed(),
+                Err(_) => {
+                    outcome.record_failure(&child, 0);
+                    continue;
+                }
             };
             if child_metadata.file_type().is_symlink() || child_metadata.is_file() {
                 let size = if child_metadata.is_file() {
@@ -128,14 +178,17 @@ fn remove_directory_contents(
                 } else {
                     0
                 };
-                if fs::remove_file(&child).is_err() {
-                    return outcome.failed();
+                if remove_with_retry(&child, path, |p| fs::remove_file(p)).is_err() {
+                    outcome.record_failure(&child, size);
+                    continue;
                 }
                 outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(size);
                 outcome.removed_entries = outcome.removed_entries.saturating_add(1);
                 progress(0);
             } else if child_metadata.is_dir() {
                 stack.push((child, false));
+            } else {
+                outcome.record_failure(&child, 0);
             }
         }
     }
@@ -229,6 +282,136 @@ pub fn clean_target_with_progress(
     progress: &mut dyn FnMut(u64),
     cancel: &Arc<AtomicBool>,
 ) -> CleanResult {
+    clean_target_detailed(
+        target,
+        estimated_bytes,
+        estimated_entries,
+        mode,
+        progress,
+        cancel,
+        &mut FailureDetails::default(),
+    )
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct FailureDetails {
+    pub failed_paths: Vec<PathBuf>,
+    pub failed_bytes: u64,
+}
+
+fn remaining_cache(path: &Path) -> std::io::Result<(u64, u64)> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        other => {
+            other?;
+        }
+    }
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    for entry in jwalk::WalkDir::new(path)
+        .skip_hidden(false)
+        .follow_links(false)
+        .parallelism(jwalk::Parallelism::Serial)
+    {
+        let entry = entry.map_err(std::io::Error::other)?;
+        if let Some(error) = entry.read_children.as_ref().and_then(|c| c.error()) {
+            return Err(std::io::Error::other(error.to_string()));
+        }
+        if entry.file_type().is_file() {
+            bytes = bytes.saturating_add(entry.metadata().map_err(std::io::Error::other)?.len());
+            files += 1;
+        }
+    }
+    Ok((bytes, files))
+}
+
+/// Preview only: open Unix files may unlink successfully but retain blocks
+/// until their last descriptor closes. Do not present them as a failure.
+pub fn removal_warnings(target: &CleanTarget) -> FailureDetails {
+    let mut details = FailureDetails::default();
+    if target.is_command() {
+        return details;
+    }
+    let path = target.resolved_path();
+    #[cfg(unix)]
+    let open_files: std::collections::HashSet<PathBuf> = {
+        use std::os::unix::ffi::OsStrExt;
+        let mut command = std::process::Command::new("lsof");
+        command.args(["-nP", "-Fn0"]);
+        if path.is_dir() {
+            command.arg("+D");
+        }
+        command.arg(&path);
+        command
+            .output()
+            .ok()
+            .into_iter()
+            .flat_map(|out| {
+                out.stdout
+                    .split(|b| *b == 0)
+                    .filter_map(|field| {
+                        let name = field.strip_prefix(b"n")?;
+                        Some(PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    #[cfg(not(unix))]
+    let open_files = std::collections::HashSet::<PathBuf>::new();
+    for entry in jwalk::WalkDir::new(&path)
+        .skip_hidden(false)
+        .follow_links(false)
+        .parallelism(jwalk::Parallelism::Serial)
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                if let Some(p) = e.path() {
+                    details.failed_paths.push(p.to_owned());
+                }
+                continue;
+            }
+        };
+        if entry
+            .read_children
+            .as_ref()
+            .and_then(|c| c.error())
+            .is_some()
+        {
+            details.failed_paths.push(entry.path());
+        } else if entry.file_type().is_file()
+            && let Some(parent) = entry.path().parent()
+            && (open_files.contains(&entry.path())
+                || parent.metadata().is_ok_and(|m| m.permissions().readonly()))
+        {
+            details.failed_paths.push(entry.path());
+            details.failed_bytes = details
+                .failed_bytes
+                .saturating_add(entry.metadata().map_or(0, |m| m.len()));
+        }
+    }
+    details
+}
+
+pub fn clean_target_detailed(
+    target: &CleanTarget,
+    estimated_bytes: u64,
+    estimated_entries: u64,
+    mode: CleanMode,
+    progress: &mut dyn FnMut(u64),
+    cancel: &Arc<AtomicBool>,
+    failures: &mut FailureDetails,
+) -> CleanResult {
+    if target.requires_sudo && mode == CleanMode::Execute {
+        return CleanResult {
+            target: target.clone(),
+            reclaimed_bytes: 0,
+            removed_entries: 0,
+            errors: 1,
+            error_detail: Some(format!("requires_admin: {}", target.command.join(" "))),
+        };
+    }
     if target.is_command() {
         if is_builtin_docker_builder_prune(target) {
             return clean_docker_builder_prune(
@@ -239,17 +422,6 @@ pub fn clean_target_with_progress(
                 progress,
                 cancel,
                 std::ffi::OsStr::new("docker"),
-            );
-        }
-        if is_builtin_ios_simulator_reset(target) {
-            return clean_ios_simulator_reset(
-                target,
-                estimated_bytes,
-                estimated_entries,
-                mode,
-                progress,
-                cancel,
-                std::ffi::OsStr::new("xcrun"),
             );
         }
         return clean_command_target(
@@ -265,8 +437,11 @@ pub fn clean_target_with_progress(
     let raw_path = target.resolved_path();
 
     // Missing targets are not an error: report zero work done.
-    let raw_exists = fs::symlink_metadata(&raw_path).is_ok();
-    if !raw_exists {
+    if let Err(error) = fs::symlink_metadata(&raw_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            failures.failed_paths.push(raw_path);
+            return command_error(target, error.to_string());
+        }
         return CleanResult {
             target: target.clone(),
             reclaimed_bytes: 0,
@@ -311,6 +486,92 @@ pub fn clean_target_with_progress(
         };
     }
 
+    #[cfg(unix)]
+    if !target_is_symlink && let Err(error) = crate::application::maintenance::idle(&path) {
+        failures.failed_paths.push(path);
+        failures.failed_bytes = estimated_bytes;
+        return command_error(target, error.to_string());
+    }
+    let go_cache = !target_is_symlink
+        && path.is_dir()
+        && target.origin == crate::domain::TargetOrigin::Builtin
+        && target.name == "Go Module Cache"
+        && target.path == "~/go/pkg/mod";
+    if go_cache
+        && let Some(go) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(format!("go{}", std::env::consts::EXE_SUFFIX)))
+                .find(|p| p.is_file())
+        })
+    {
+        let mut cmd = std::process::Command::new(go);
+        // Pin the cache to the confirmed target, even when the user's Go
+        // environment points to a different GOMODCACHE.
+        cmd.env("GOMODCACHE", &path).args(["clean", "-modcache"]);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return command_error(target, "cleanup cancelled".into());
+        }
+        let before = match remaining_cache(&path) {
+            Ok(size) => size,
+            Err(e) => return command_error(target, format!("cannot measure module cache: {e}")),
+        };
+        let error_detail = match run_cancellable_command(cmd, cancel, progress) {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(format!(
+                "go clean: {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )),
+            Err(error) => Some(error),
+        };
+        let after = match remaining_cache(&path) {
+            Ok(size) => size,
+            Err(e) => {
+                return command_error(target, format!("module cache result unavailable: {e}"));
+            }
+        };
+        if error_detail.is_some() {
+            failures.failed_paths.push(path);
+            failures.failed_bytes = after.0;
+        }
+        return CleanResult {
+            target: target.clone(),
+            reclaimed_bytes: before.0.saturating_sub(after.0),
+            removed_entries: before.1.saturating_sub(after.1),
+            errors: u64::from(error_detail.is_some()),
+            error_detail,
+        };
+    }
+    #[cfg(unix)]
+    if go_cache {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        // Equivalent to u+w for private cache entries, without following
+        // symlinks or changing the permissions of files hardlinked elsewhere.
+        for entry in jwalk::WalkDir::new(&path)
+            .skip_hidden(false)
+            .follow_links(false)
+            .parallelism(jwalk::Parallelism::Serial)
+            .into_iter()
+            .flatten()
+        {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if !(entry.file_type().is_file() || entry.file_type().is_dir()) {
+                continue;
+            }
+            if let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(entry.path())
+                && let Ok(metadata) = file.metadata()
+                && (metadata.is_dir() || (metadata.is_file() && metadata.nlink() == 1))
+                && metadata.mode() & 0o200 == 0
+            {
+                let _ = file.set_permissions(fs::Permissions::from_mode(metadata.mode() | 0o200));
+            }
+        }
+    }
     if target.delete_entire {
         if target_is_symlink {
             return CleanResult {
@@ -322,6 +583,8 @@ pub fn clean_target_with_progress(
             };
         }
         let outcome = force_remove_with_progress(&path, progress, cancel);
+        failures.failed_paths = outcome.failed_paths;
+        failures.failed_bytes = outcome.failed_bytes;
         return CleanResult {
             target: target.clone(),
             reclaimed_bytes: outcome.reclaimed_bytes,
@@ -338,14 +601,21 @@ pub fn clean_target_with_progress(
 
     if target_is_symlink || path.is_file() {
         let outcome = force_remove_with_progress(&path, progress, cancel);
+        if !outcome.complete {
+            failures.failed_bytes =
+                fs::symlink_metadata(&path).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+            failures.failed_paths.push(path.clone());
+        }
         reclaimed_bytes = outcome.reclaimed_bytes;
         removed_entries = outcome.removed_entries;
         errors = u64::from(!outcome.complete);
     } else if path.is_dir() {
         let outcome = force_remove_contents_with_progress(&path, progress, cancel);
+        failures.failed_paths = outcome.failed_paths;
+        failures.failed_bytes = outcome.failed_bytes;
         reclaimed_bytes = outcome.reclaimed_bytes;
         removed_entries = outcome.removed_entries;
-        errors = u64::from(!outcome.complete);
+        errors = (failures.failed_paths.len() as u64).max(u64::from(!outcome.complete));
     }
 
     CleanResult {
@@ -420,73 +690,6 @@ fn canonicalize_cleanup_target(raw_path: &Path) -> Option<(PathBuf, bool, Cleanu
         return None;
     }
     Some((canonical, false, canonical_identity))
-}
-
-fn is_builtin_ios_simulator_reset(target: &CleanTarget) -> bool {
-    target.origin == crate::domain::TargetOrigin::Builtin
-        && target.name == "iOS Simulators Reset"
-        && target.command
-            == [
-                "sh",
-                "-c",
-                "xcrun simctl shutdown all 2>/dev/null; xcrun simctl erase all",
-            ]
-}
-
-fn clean_ios_simulator_reset(
-    target: &CleanTarget,
-    estimated_bytes: u64,
-    estimated_entries: u64,
-    mode: CleanMode,
-    progress: &mut dyn FnMut(u64),
-    cancel: &Arc<AtomicBool>,
-    xcrun_executable: &std::ffi::OsStr,
-) -> CleanResult {
-    if mode == CleanMode::DryRun {
-        return CleanResult {
-            target: target.clone(),
-            reclaimed_bytes: estimated_bytes,
-            removed_entries: estimated_entries,
-            errors: 0,
-            error_detail: None,
-        };
-    }
-    let mut shutdown = std::process::Command::new(xcrun_executable);
-    shutdown.args(["simctl", "shutdown", "all"]);
-    let shutdown_output = match run_cancellable_command(shutdown, cancel, progress) {
-        Ok(output) => output,
-        Err(error) => return command_error(target, error),
-    };
-    if !shutdown_output.status.success() {
-        return command_failure(
-            target,
-            "xcrun simctl shutdown all",
-            shutdown_output.status,
-            &shutdown_output.stderr,
-        );
-    }
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return command_error(target, "simulator reset was cancelled".into());
-    }
-
-    let mut erase = std::process::Command::new(xcrun_executable);
-    erase.args(["simctl", "erase", "all"]);
-    match run_cancellable_command(erase, cancel, progress) {
-        Ok(output) if output.status.success() => CleanResult {
-            target: target.clone(),
-            reclaimed_bytes: estimated_bytes,
-            removed_entries: estimated_entries,
-            errors: 0,
-            error_detail: None,
-        },
-        Ok(output) => command_failure(
-            target,
-            "xcrun simctl erase all",
-            output.status,
-            &output.stderr,
-        ),
-        Err(error) => command_error(target, error),
-    }
 }
 
 fn run_cancellable_command(
@@ -962,8 +1165,8 @@ mod tests {
     #[cfg(unix)]
     use super::{
         CleanupTargetIdentity, canonicalize_cleanup_target, clean_docker_builder_prune,
-        clean_ios_simulator_reset, clean_target, clean_target_with_progress,
-        cleanup_target_identities_agree, cleanup_target_identity_matches,
+        clean_target, clean_target_with_progress, cleanup_target_identities_agree,
+        cleanup_target_identity_matches,
     };
     use crate::application::cleaner::CleanMode;
 
@@ -1125,7 +1328,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reports_permission_errors_on_read_only_directory() {
+    fn retries_owned_read_only_directory() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().expect("create tempdir");
@@ -1149,7 +1352,8 @@ mod tests {
         };
 
         let result = clean_target(&target, 3, 1, CleanMode::Execute);
-        assert!(result.errors > 0);
+        assert_eq!(result.errors, 0);
+        assert_eq!(result.reclaimed_bytes, 3);
 
         let mut perms = fs::metadata(&root).expect("metadata").permissions();
         perms.set_mode(0o755);
@@ -1369,123 +1573,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn simulator_reset_dry_run_is_read_only_and_execution_uses_fixed_arguments() {
-        use std::sync::{Arc, atomic::AtomicBool};
-
-        let directory = tempfile::tempdir().unwrap();
-        let xcrun = directory.path().join("xcrun");
-        let arguments_log = directory.path().join("xcrun-arguments.log");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}';\nif [ \"$2\" = erase ]; then echo 'simulator reset complete'; fi\n",
-            arguments_log.display()
-        );
-        fs::write(&xcrun, script).unwrap();
-        let mut permissions = fs::metadata(&xcrun).unwrap().permissions();
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(0o755);
-        fs::set_permissions(&xcrun, permissions).unwrap();
-        let target = CleanTarget {
-            name: Cow::Borrowed("iOS Simulators Reset"),
-            path: Cow::Borrowed(""),
-            description: Cow::Borrowed("test"),
-            command: &[
-                "sh",
-                "-c",
-                "xcrun simctl shutdown all 2>/dev/null; xcrun simctl erase all",
-            ],
-            requires_sudo: false,
-            dangerous: true,
-            delete_entire: false,
-            origin: TargetOrigin::Builtin,
-        };
-        let cancellation = Arc::new(AtomicBool::new(false));
-
-        let preview = clean_ios_simulator_reset(
-            &target,
-            1234,
-            9,
-            CleanMode::DryRun,
-            &mut |_| {},
-            &cancellation,
-            xcrun.as_os_str(),
-        );
-        assert_eq!(preview.errors, 0);
-        assert_eq!(preview.reclaimed_bytes, 1234);
-        assert!(
-            !arguments_log.exists(),
-            "dry-run must not invoke simulator tools"
-        );
-
-        let result = clean_ios_simulator_reset(
-            &target,
-            1234,
-            9,
-            CleanMode::Execute,
-            &mut |_| {},
-            &cancellation,
-            xcrun.as_os_str(),
-        );
-        assert_eq!(result.errors, 0, "{:?}", result.error_detail);
-        assert_eq!(result.reclaimed_bytes, 1234);
-        assert_eq!(
-            fs::read_to_string(arguments_log).unwrap(),
-            "simctl shutdown all\nsimctl erase all\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn simulator_reset_does_not_erase_when_shutdown_fails() {
-        use std::sync::{Arc, atomic::AtomicBool};
-
-        let directory = tempfile::tempdir().unwrap();
-        let xcrun = directory.path().join("xcrun");
-        let arguments_log = directory.path().join("xcrun-arguments.log");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}';\nif [ \"$2\" = shutdown ]; then echo 'shutdown failed' >&2; exit 7; fi\nif [ \"$2\" = erase ]; then echo 'erase must not run' >&2; exit 9; fi\n",
-            arguments_log.display()
-        );
-        fs::write(&xcrun, script).unwrap();
-        let mut permissions = fs::metadata(&xcrun).unwrap().permissions();
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(0o755);
-        fs::set_permissions(&xcrun, permissions).unwrap();
-        let target = CleanTarget {
-            name: Cow::Borrowed("iOS Simulators Reset"),
-            path: Cow::Borrowed(""),
-            description: Cow::Borrowed("test"),
-            command: &[
-                "sh",
-                "-c",
-                "xcrun simctl shutdown all 2>/dev/null; xcrun simctl erase all",
-            ],
-            requires_sudo: false,
-            dangerous: true,
-            delete_entire: false,
-            origin: TargetOrigin::Builtin,
-        };
-
-        let result = clean_ios_simulator_reset(
-            &target,
-            100,
-            2,
-            CleanMode::Execute,
-            &mut |_| {},
-            &Arc::new(AtomicBool::new(false)),
-            xcrun.as_os_str(),
-        );
-
-        assert_eq!(result.errors, 1);
-        assert_eq!(result.reclaimed_bytes, 0);
-        assert!(result.error_detail.unwrap().contains("shutdown failed"));
-        assert_eq!(
-            fs::read_to_string(arguments_log).unwrap(),
-            "simctl shutdown all\n"
-        );
-    }
-
     #[test]
     fn clean_command_target_dry_run_returns_estimates() {
         let target = CleanTarget {
@@ -1569,7 +1656,7 @@ mod tests {
     }
 
     #[test]
-    fn privileged_command_inherits_terminal_streams() {
+    fn privileged_command_is_report_only() {
         let target = CleanTarget {
             name: Cow::Borrowed("Interactive Command"),
             path: Cow::Borrowed(""),
@@ -1583,8 +1670,8 @@ mod tests {
 
         let result = clean_target(&target, 0, 0, CleanMode::Execute);
 
-        assert_eq!(result.errors, 0);
-        assert_eq!(result.error_detail, None);
+        assert_eq!(result.errors, 1);
+        assert!(result.error_detail.unwrap().starts_with("requires_admin:"));
     }
 
     #[test]

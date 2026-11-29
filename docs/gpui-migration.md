@@ -24,3 +24,17 @@ keyboard interaction and actual window rendering separately from component
 tests, and check supported OS builds. Do not start real cleanup or use user data
 as a visual test fixture. The user reported a bug but has not yet supplied its
 reproduction steps; it cannot be treated as fixed by this migration.
+
+## Rune comparison
+
+`cargo run --manifest-path examples/rune-preview/Cargo.toml` launches a
+read-only comparison using the same cancellable disk scanner. Select a folder,
+scan, navigate a directory, return to its parent, then start and cancel another
+scan. Tab/Return operate the focusable actions. The prototype limits the list
+to the first 50 children. Its separate manifest confines Rune's required GPU,
+text and windowing dependency patches to this example.
+
+The Linux and arm64 macOS headless renderers each produced a 1440×1040
+initial frame. The runtime scan, navigation and cancellation test passed on
+both platforms. Native macOS folder selection and keyboard interaction remain
+unverified: the SSH session could not send Apple Events to System Events.

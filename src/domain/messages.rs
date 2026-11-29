@@ -16,6 +16,8 @@ pub enum AppEvent {
     },
     ScanFinished,
     TargetCleaned {
+        failed_paths: Vec<std::path::PathBuf>,
+        failed_bytes: u64,
         target_name: String,
         reclaimed_bytes: u64,
         removed_entries: u64,

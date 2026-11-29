@@ -146,6 +146,7 @@ pub struct ExploreData {
     /// a main repository's `worktrees/` folder).
     pub worktrees: Vec<Worktree>,
     pub errors: u64,
+    pub denied_paths: std::collections::BTreeSet<PathBuf>,
 }
 
 /// Well-known locations resolved by the caller (platform/XDG aware).
@@ -171,6 +172,7 @@ pub struct KnownTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
+    Recurring,
     Games,
     Media,
     Downloads,
@@ -189,6 +191,7 @@ pub enum Category {
 impl Category {
     pub fn label(self, lang: Language) -> &'static str {
         let (pt, en) = match self {
+            Category::Recurring => ("Crescimento recorrente", "Recurring growth"),
             Category::Games => ("Jogos", "Games"),
             Category::Media => ("Mídia", "Media"),
             Category::Downloads => ("Downloads", "Downloads"),
@@ -850,6 +853,7 @@ mod tests {
             ],
             worktrees: Vec::new(),
             errors: 0,
+            denied_paths: Default::default(),
         };
         let known = KnownDirs {
             home: home.clone(),

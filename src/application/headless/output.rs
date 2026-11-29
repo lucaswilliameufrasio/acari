@@ -64,6 +64,7 @@ pub fn print_scan_finished_json(
 
 /// Emit a compact JSON object describing the completed cleaning run.
 pub fn print_cleaning_finished_json(
+    results: &[serde_json::Value],
     cleaned_targets: u64,
     reclaimed_bytes: u64,
     errors: u64,
@@ -71,9 +72,12 @@ pub fn print_cleaning_finished_json(
     cancelled: bool,
 ) {
     let dry_run = matches!(mode, CleanMode::DryRun);
+    let measured =
+        (dry_run || results.iter().all(|r| !r["freed"].is_null())).then_some(reclaimed_bytes);
     println!(
-        "{{\"cleaned_targets\":{},\"reclaimed_bytes\":{},\"errors\":{},\"cancelled\":{},\"dry_run\":{}}}",
-        cleaned_targets, reclaimed_bytes, errors, cancelled, dry_run
+        "{}",
+        serde_json::json!({"cleaned_targets":cleaned_targets,"reclaimed_bytes":measured,"errors":errors,
+        "cancelled":cancelled,"dry_run":dry_run,"results":results})
     );
 }
 

@@ -21,6 +21,8 @@ use crate::infrastructure::explore::{self, ExploreOptions, ExploreProgress};
 
 #[derive(Debug, Clone)]
 pub struct GuideOptions {
+    pub diff: bool,
+    pub free_goal: Option<u64>,
     /// Paths to explore; empty means the home directory (plus the system
     /// temp directory when it lives on the same disk).
     pub paths: Vec<PathBuf>,
@@ -37,6 +39,8 @@ pub struct GuideOptions {
 impl Default for GuideOptions {
     fn default() -> Self {
         Self {
+            diff: false,
+            free_goal: None,
             paths: Vec::new(),
             min_bytes: 1_000_000_000,
             stale_days: 30,
@@ -91,13 +95,20 @@ pub struct NextStep {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuideReport {
+    #[serde(default)]
+    pub requires_admin: Vec<AdminFinding>,
+    #[serde(default = "report_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub min_bytes: Option<u64>,
     /// When the report was produced (unix seconds).
     #[serde(default)]
     pub generated_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<Volume>,
     pub roots: Vec<RootUsage>,
-    /// Used space on the volume that lives outside the explored roots.
+    /// Volume used minus measured bytes on that volume, including inaccessible
+    /// subtrees, snapshots, metadata and usage outside the roots (legacy name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside_roots: Option<u64>,
     pub categories: Vec<CategorySummary>,
@@ -105,7 +116,21 @@ pub struct GuideReport {
     pub totals: Totals,
     pub next_steps: Vec<NextStep>,
     pub scan_errors: u64,
+    #[serde(default)]
+    pub denied_paths: std::collections::BTreeSet<PathBuf>,
     pub elapsed_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminFinding {
+    pub target: String,
+    pub reason: String,
+    pub command: String,
+    pub bytes: Option<u64>,
+}
+
+fn report_version() -> u32 {
+    1
 }
 
 fn now_secs() -> u64 {
@@ -165,7 +190,14 @@ pub fn build_report(opts: &GuideOptions, cfg: &TargetConfig, lang: Language) -> 
         .and_then(|h| h.canonicalize().ok())
         .unwrap_or_else(|| PathBuf::from("/"));
     let roots = if opts.paths.is_empty() {
-        default_roots(&home)
+        let mut roots = default_roots(&home);
+        roots.extend(
+            cfg.project_scan
+                .roots
+                .iter()
+                .map(|root| crate::domain::expand_tilde(root)),
+        );
+        roots
     } else {
         opts.paths.clone()
     };
@@ -209,9 +241,162 @@ pub fn build_report(opts: &GuideOptions, cfg: &TargetConfig, lang: Language) -> 
         stale_days: opts.stale_days,
         now: now_secs(),
     };
-    let findings =
+    let mut findings =
         insights::build_findings(&data, &known, &known_targets(cfg), &insight_opts, lang);
-    assemble(data, findings, cfg, opts, &home, lang, started)
+    let entries = crate::infrastructure::history::retained_entries();
+    let samples = crate::infrastructure::state::read_json::<Vec<crate::domain::alerts::Sample>>(
+        "disk-samples.json",
+    )
+    .unwrap_or_default();
+    explain_recurring(&mut findings, &entries, &data, &samples, insight_opts.now);
+    let mut report = assemble(data, findings, cfg, opts, &home, lang, started);
+    if let Some(volume) = &report.volume
+        && explore::device_of(&volume.path) == explore::device_of(&home)
+        && let (Some(first), Some(last)) = (
+            samples.iter().min_by_key(|s| s.at),
+            samples.iter().max_by_key(|s| s.at),
+        )
+        && last.at.saturating_sub(first.at) >= 86400
+        && first.free > last.free
+    {
+        let days = volume.free as f64 / (first.free - last.free) as f64
+            * (last.at - first.at) as f64
+            / 86400.;
+        report.next_steps.push(NextStep {
+            title: format!("At the sampled rate this volume will fill in about {days:.1} days."),
+            command: None,
+        });
+    }
+    report
+}
+
+fn explain_recurring(
+    findings: &mut Vec<Finding>,
+    entries: &[String],
+    data: &ExploreData,
+    samples: &[crate::domain::alerts::Sample],
+    now: u64,
+) {
+    let group = |path: &Path, recorded: Option<&Path>| {
+        let name = path.file_name().unwrap_or_default();
+        let is_build = crate::domain::insights::BuildKind::RULES
+            .iter()
+            .any(|(dir, _, _)| name == *dir);
+        if !is_build {
+            return path.to_owned();
+        }
+        if let Some(repo) = recorded {
+            return repo.join(name);
+        }
+        for tree in &data.worktrees {
+            if let Some(repo) = &tree.main_repo
+                && path.starts_with(&tree.path)
+            {
+                return repo.join(name);
+            }
+        }
+        if let Some(root) = path.ancestors().skip(1).find(|d| d.join(".git").is_dir()) {
+            return root.join(name);
+        }
+        path.to_owned()
+    };
+    let mut totals = BTreeMap::new();
+    for entry in entries {
+        let parsed = if let Some(json) = entry.strip_prefix("path-cleanup ") {
+            serde_json::from_str::<crate::infrastructure::history::PathCleanup>(json)
+                .ok()
+                .map(|e| (group(&e.path, e.repository.as_deref()), e.bytes, e.at))
+        } else {
+            let Some((stamp, rest)) = entry.split_once(" | Build folder deleted (mcp) | path=")
+            else {
+                continue;
+            };
+            let Some((path, bytes)) = rest.rsplit_once(" reclaimed=") else {
+                continue;
+            };
+            let Ok(bytes) = bytes.parse::<u64>() else {
+                continue;
+            };
+            let Ok(time) = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S") else {
+                continue;
+            };
+            let Ok(at) = u64::try_from(time.and_utc().timestamp()) else {
+                continue;
+            };
+            Some((group(Path::new(path), None), bytes, at))
+        };
+        let Some((key, bytes, at)) = parsed else {
+            continue;
+        };
+        if at > now || now - at > 7 * 86400 || bytes == 0 {
+            continue;
+        }
+        let (count, total, first, last) = totals.entry(key).or_insert((0u64, 0u64, at, at));
+        *count += 1;
+        *total = total.saturating_add(bytes);
+        *first = (*first).min(at);
+        *last = (*last).max(at);
+    }
+    let represented: std::collections::HashSet<_> =
+        findings.iter().map(|f| group(&f.path, None)).collect();
+    for (path, (count, _, _, _)) in &totals {
+        if *count < 2
+            || represented.contains(path)
+            || !data.roots.iter().any(|root| path.starts_with(root))
+        {
+            continue;
+        }
+        // A just-cleaned directory can be absent or below the display threshold.
+        // Keep historical bytes out of current usage and reclamation estimates.
+        findings.push(Finding {
+            path: path.clone(),
+            bytes: 0,
+            files: 0,
+            category: Category::Recurring,
+            label: String::new(),
+            risk: Risk::Review,
+            action: Action::Review,
+            hint: String::new(),
+            idle_days: None,
+            details: vec![],
+        });
+    }
+    for f in findings.iter_mut() {
+        let Some(&(count, total, first, last)) = totals.get(&group(&f.path, None)) else {
+            continue;
+        };
+        if count < 2 {
+            continue;
+        }
+        let prevention = match f.path.file_name().and_then(|s| s.to_str()) {
+            Some("target") => "Share a per-repository CARGO_TARGET_DIR or use sccache.",
+            Some("node_modules") => "Use pnpm's shared store and reuse the worktree.",
+            Some(".dart_tool") => "Share the FVM SDK and close finished worktrees.",
+            Some(".gradle") => "Enable org.gradle.caching=true and share the wrapper.",
+            Some("vendor") => "Reuse Composer's global cache and keep vendor out of Git.",
+            Some("mod") => {
+                "Go modules already share a global cache; use GOFLAGS=-modcacherw when needed."
+            }
+            Some("DerivedData") => {
+                "Share compatible Xcode DerivedData and keep one simulator runtime per major."
+            }
+            _ => "Reuse a development worktree and close completed worktrees.",
+        };
+        f.category = Category::Recurring;
+        f.label = "Repeated cleanup".into();
+        f.action = Action::Review;
+        f.hint = format!(
+            "{} across {count} cleanups in {} day(s); builds or installs likely recreated this output. {prevention}",
+            format_bytes(total),
+            (last - first).div_ceil(86400).max(1)
+        );
+        if let Some(sample) = samples.iter().rev().find(|s| s.at >= first && s.at <= now) {
+            f.hint.push_str(&format!(
+                " Volume free at last sample: {}.",
+                format_bytes(sample.free)
+            ));
+        }
+    }
 }
 
 fn assemble(
@@ -258,11 +443,68 @@ fn assemble(
         app: non_overlapping_total(findings.iter().filter(|f| f.risk == Risk::App)),
         review: non_overlapping_total(findings.iter().filter(|f| f.risk == Risk::Review)),
     };
-    let next_steps = next_steps(&findings, cfg, opts, outside_roots, home, lang);
+    let mut next_steps = next_steps(&findings, cfg, opts, outside_roots, home, lang);
+    next_steps.push(NextStep {
+        title: tr(lang, "Para um hook antes do build/deploy, escolha o perfil e a meta de espaço. Use --guard-cmd ou --lock antes de aplicar. Códigos: 0 OK, 1 erro, 2 meta não atingida, 3 bloqueado.",
+            "For a pre-build/deploy hook, select a profile and space goal. Use --guard-cmd or --lock before applying. Exit codes: 0 OK, 1 error, 2 below goal, 3 blocked.").into(),
+        command: Some("acari ensure --free 20GiB --profile dev-workstation --dry-run --json".into()),
+    });
+    next_steps.push(NextStep {
+        title: tr(lang,"Prevenção para agentes: instale a skill disk-hygiene. Veja `acari maintain --help` para manutenção por aplicativo.",
+            "Prevent repeated builds with the disk-hygiene agent skill. See `acari maintain --help` for app-specific maintenance.").into(),
+        command: Some("acari skill install --project".into()),
+    });
+    if data.errors > 0
+        || volume
+            .as_ref()
+            .zip(outside_roots)
+            .is_some_and(|(v, gap)| gap > v.used / 10)
+    {
+        next_steps.insert(0, NextStep {
+            title: tr(lang, "Cobertura parcial: a diferença inclui dados fora das raízes e dados não medidos.", "Partial coverage: the gap includes data outside the scan roots and unmeasured data.").into(),
+            command: None,
+        });
+        #[cfg(target_os = "macos")]
+        {
+            next_steps.push(NextStep { title: "Full Disk Access: authorize the terminal or acari in Privacy & Security, then rescan. Compare allocated blocks (du -h) with apparent size (du -Ah or stat) for OrbStack data.img, Docker.raw and UTM images.".into(), command: None });
+            for cmd in [
+                &["tmutil", "listlocalsnapshots", "/"][..],
+                &["xcrun", "simctl", "runtime", "list"][..],
+            ] {
+                let inventory = crate::infrastructure::exec::run_command_get_stdout(cmd)
+                    .unwrap_or_else(|e| format!("unavailable: {e}"));
+                next_steps.push(NextStep {
+                    title: format!("{}:\n{}", cmd.join(" "), inventory.trim()),
+                    command: None,
+                });
+                if inventory.contains("com.apple.os.update")
+                    || inventory.contains("MSUPrepareUpdate")
+                {
+                    next_steps.push(NextStep {
+                        title: "Install the pending macOS update to release update snapshots."
+                            .into(),
+                        command: None,
+                    });
+                }
+            }
+        }
+    }
 
     let categories = summarize_categories(&findings, lang);
 
     GuideReport {
+        requires_admin: prepare_targets(&[], &[], &[])
+            .into_iter()
+            .filter(|t| t.requires_sudo)
+            .map(|t| AdminFinding {
+                target: t.name.into_owned(),
+                reason: t.description.into_owned(),
+                command: t.command.join(" "),
+                bytes: None,
+            })
+            .collect(),
+        schema_version: report_version(),
+        min_bytes: Some(opts.min_bytes),
         generated_at: now_secs(),
         volume,
         roots,
@@ -272,6 +514,7 @@ fn assemble(
         totals,
         next_steps,
         scan_errors: data.errors,
+        denied_paths: data.denied_paths,
         elapsed_secs: started.elapsed().as_secs_f64(),
     }
 }
@@ -446,17 +689,17 @@ fn next_steps(
     {
         let title = match lang {
             Language::Portuguese => format!(
-                "{} estão fora do seu home (sistema, /var, /opt, outros usuários). Para investigar:",
+                "{} não foram contabilizados. Para inspecionar outras pastas do volume:",
                 format_bytes(outside)
             ),
             Language::English => format!(
-                "{} lives outside your home (system, /var, /opt, other users). To investigate:",
+                "{} was not accounted for. To inspect other folders on this volume:",
                 format_bytes(outside)
             ),
         };
         steps.push(NextStep {
             title,
-            command: Some("sudo acari guide /var /opt /usr".into()),
+            command: Some("acari guide /var /opt /usr".into()),
         });
     }
 
@@ -531,8 +774,8 @@ pub fn render_text(report: &GuideReport, opts: &GuideOptions, lang: Language) ->
             "{}",
             tr(
                 lang,
-                "O sistema de arquivos comprime/deduplica dados (btrfs, APFS...): os tamanhos abaixo são antes da compressão e somam mais que o espaço usado.",
-                "The filesystem compresses/deduplicates data (btrfs, APFS...): sizes below are pre-compression and add up to more than the used space."
+                "As raízes somam mais que o uso do volume. Verifique volumes distintos, blocos compartilhados e compressão.",
+                "Root totals exceed the reported volume usage. Check for multiple volumes, shared blocks and compression."
             ),
         );
     } else if let Some(outside) = report.outside_roots {
@@ -542,8 +785,8 @@ pub fn render_text(report: &GuideReport, opts: &GuideOptions, lang: Language) ->
             format_bytes(outside),
             tr(
                 lang,
-                "do disco estão fora dessas pastas (sistema e outros usuários).",
-                "of the disk lives outside these folders (system and other users)."
+                "de diferença entre o uso do volume e os bytes medidos nestas raízes.",
+                "gap between volume usage and bytes measured under the scan roots."
             ),
         );
     }
@@ -622,6 +865,9 @@ pub fn render_text(report: &GuideReport, opts: &GuideOptions, lang: Language) ->
         )
     );
 
+    for admin in &report.requires_admin {
+        let _ = writeln!(out, "requires_admin: {} — {}", admin.target, admin.command);
+    }
     if !report.next_steps.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "{}", tr(lang, "Próximos passos:", "Next steps:"));
@@ -633,6 +879,14 @@ pub fn render_text(report: &GuideReport, opts: &GuideOptions, lang: Language) ->
         }
     }
     if report.scan_errors > 0 {
+        for path in &report.denied_paths {
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                tr(lang, "Acesso negado", "Access denied"),
+                path.display()
+            );
+        }
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -702,6 +956,7 @@ fn render_finding(out: &mut String, f: &Finding, home: &Path, lang: Language) {
 
 pub fn category_slug(category: Category) -> &'static str {
     match category {
+        Category::Recurring => "recurring",
         Category::Games => "games",
         Category::Media => "media",
         Category::Downloads => "downloads",
@@ -719,7 +974,8 @@ pub fn category_slug(category: Category) -> &'static str {
 }
 
 pub fn parse_category(raw: &str) -> Option<Category> {
-    const ALL: [Category; 13] = [
+    const ALL: [Category; 14] = [
+        Category::Recurring,
         Category::Games,
         Category::Media,
         Category::Downloads,
@@ -739,6 +995,7 @@ pub fn parse_category(raw: &str) -> Option<Category> {
 
 pub fn category_slugs() -> Vec<&'static str> {
     [
+        "recurring",
         "games",
         "media",
         "downloads",
@@ -760,6 +1017,87 @@ pub fn category_slugs() -> Vec<&'static str> {
 pub fn run_guide(opts: &GuideOptions, json: bool, lang: Language) -> anyhow::Result<()> {
     let cfg = target_config::load_config();
     let mut report = build_report(opts, &cfg, lang);
+    let mut requested_steps = Vec::new();
+    if opts.diff {
+        let previous = load_saved_report();
+        match previous {
+            Some(old)
+                if old.scan_errors == 0
+                    && report.scan_errors == 0
+                    && old.min_bytes == report.min_bytes
+                    && old
+                        .roots
+                        .iter()
+                        .map(|r| &r.path)
+                        .eq(report.roots.iter().map(|r| &r.path)) =>
+            {
+                let mut changes = BTreeMap::new();
+                for (snapshot, sign) in [(&old, -1i128), (&report, 1)] {
+                    for f in &snapshot.findings {
+                        *changes.entry(f.path.display().to_string()).or_insert(0) +=
+                            i128::from(f.bytes) * sign;
+                    }
+                    for c in &snapshot.categories {
+                        *changes
+                            .entry(format!("category: {}", category_slug(c.category)))
+                            .or_insert(0) += i128::from(c.bytes) * sign;
+                    }
+                }
+                for (name, delta) in changes.into_iter().filter(|(_, d)| *d != 0) {
+                    requested_steps.push(NextStep {
+                        title: format!("{name}: {delta:+} reported bytes"),
+                        command: None,
+                    });
+                }
+                if requested_steps.is_empty() {
+                    requested_steps.push(NextStep {
+                        title: "No reported size changes.".into(),
+                        command: None,
+                    });
+                }
+            }
+            _ => requested_steps.push(NextStep {
+                title:
+                    "No comparable complete baseline (check roots, minimum size and scan errors)."
+                        .into(),
+                command: None,
+            }),
+        }
+    }
+    if let Some(goal) = opts.free_goal {
+        let mut chosen: Vec<&Finding> = Vec::new();
+        for f in report
+            .findings
+            .iter()
+            .filter(|f| f.risk == Risk::Safe && f.category != Category::Recurring)
+        {
+            if non_overlapping_total(chosen.iter().copied()) >= goal {
+                break;
+            }
+            if chosen
+                .iter()
+                .any(|other| f.path.starts_with(&other.path) || other.path.starts_with(&f.path))
+            {
+                continue;
+            }
+            chosen.push(f);
+            requested_steps.push(NextStep {
+                title: format!("{}: {}", f.path.display(), format_bytes(f.bytes)),
+                command: None,
+            });
+        }
+        requested_steps.insert(
+            0,
+            NextStep {
+                title: format!(
+                    "Recovery goal: {}; estimated: {}.",
+                    format_bytes(goal),
+                    format_bytes(non_overlapping_total(chosen))
+                ),
+                command: None,
+            },
+        );
+    }
     if opts.paths.is_empty() {
         // Only full default-scope reports are reused by check, hooks and MCP.
         if let Err(e) = save_report(&report) {
@@ -769,6 +1107,8 @@ pub fn run_guide(opts: &GuideOptions, json: bool, lang: Language) -> anyhow::Res
     if opts.background {
         return Ok(());
     }
+    requested_steps.append(&mut report.next_steps);
+    report.next_steps = requested_steps;
     if let Some(category) = opts.category {
         report = only_category(report, category, lang);
     }
@@ -785,6 +1125,35 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn historical_regrowth_changes_advice_without_inflating_current_size() {
+        let history = include_str!("../../tests/fixtures/recurring/history.log")
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut findings = vec![Finding {
+            path: "/repo/target".into(),
+            bytes: 100,
+            files: 1,
+            category: Category::ProjectBuilds,
+            label: "build".into(),
+            risk: Risk::Safe,
+            action: Action::Review,
+            hint: String::new(),
+            idle_days: None,
+            details: vec![],
+        }];
+        let now = chrono::NaiveDateTime::parse_from_str("2026-11-26 09:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64;
+        explain_recurring(&mut findings, &history, &ExploreData::default(), &[], now);
+        assert_eq!(findings[0].category, Category::Recurring);
+        assert!(findings[0].hint.contains(&format_bytes(38_000_000_000)));
+        assert!(findings[0].hint.contains("CARGO_TARGET_DIR"));
+        assert_eq!(findings[0].bytes, 100);
+    }
 
     #[test]
     fn category_slugs_round_trip() {

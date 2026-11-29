@@ -171,6 +171,7 @@ pub(super) fn known_locations(known: &KnownDirs, lang: Language) -> Vec<Location
         ("Library/Containers/com.utmapp.UTM", "UTM"),
         ("Parallels", "Parallels"),
         (".lima", "Lima"),
+        (".tart", "Tart"),
         (".vagrant.d/boxes", "Vagrant"),
         ("Emulation", "Emulation"),
     ] {
@@ -180,7 +181,19 @@ pub(super) fn known_locations(known: &KnownDirs, lang: Language) -> Vec<Location
             label,
             Risk::App,
             Action::UseApp { app: label.into() },
-            vm_hint.clone(),
+            match label {
+                "Tart" => {
+                    "Inspect running/stopped machines with `acari maintain vm-inventory tart`."
+                        .into()
+                }
+                "Lima" => {
+                    "Inspect running/stopped machines with `acari maintain vm-inventory lima`."
+                        .into()
+                }
+                "UTM" => "Inspect running/stopped machines with `acari maintain vm-inventory utm`."
+                    .into(),
+                _ => vm_hint.clone(),
+            },
             None,
         );
     }
@@ -293,11 +306,22 @@ pub(super) fn known_locations(known: &KnownDirs, lang: Language) -> Vec<Location
 }
 
 pub(super) fn big_file_kind(path: &Path, lang: Language) -> (&'static str, Risk, String) {
+    if path
+        .file_name()
+        .and_then(|p| p.to_str())
+        .is_some_and(|p| p.ends_with("-json.log") || p == "ctr.log")
+        && path
+            .components()
+            .any(|c| c.as_os_str() == "containers" || c.as_os_str() == "overlay-containers")
+    {
+        return ("container log", Risk::Review, "Configure log rotation (Docker: max-size and max-file). Do not unlink logs managed by the container engine.".into());
+    }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
+        "ipa" | "apk" | "aab" => ("mobile build artifact", Risk::Review, "Check release retention, then preview `acari maintain build-artifact <absolute-path> --days 30`.".into()),
         "iso" | "img" | "dmg" | "qcow2" | "vdi" | "vmdk" | "vhd" | "vhdx" => (
             tr(lang, "imagem de disco", "disk image"),
             Risk::Review,

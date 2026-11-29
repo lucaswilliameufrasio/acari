@@ -155,6 +155,29 @@ pub fn is_installed(home: &Path, job: Job) -> bool {
     job_files(home, job).iter().all(|p| p.is_file())
 }
 
+/// Query the scheduler itself: files on disk do not imply an active timer.
+pub fn is_active(job: Job) -> Option<bool> {
+    let output = if cfg!(target_os = "linux") {
+        std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "is-active",
+                &format!("{}.timer", systemd_unit(job)),
+            ])
+            .output()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("launchctl")
+            .args([
+                "print",
+                &format!("{}/{}", launchd_domain(), launchd_label(job)),
+            ])
+            .output()
+    } else {
+        return None;
+    };
+    output.ok().map(|o| o.status.success())
+}
+
 fn run(program: &str, args: &[&str], allow_failure: bool) -> Change {
     Change::Run {
         program: program.into(),

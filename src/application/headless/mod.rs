@@ -41,6 +41,7 @@ pub async fn run_headless_with_discovery_errors(
     let mut completed: HashMap<String, (CleanTarget, u64, u64)> = HashMap::new();
     let mut scan_errors_by_target = HashMap::new();
     let mut waiting_clean_finish = false;
+    let mut cleanup_results = Vec::new();
     let target_lookup: HashMap<String, CleanTarget> = targets
         .iter()
         .cloned()
@@ -119,6 +120,8 @@ pub async fn run_headless_with_discovery_errors(
                 }
             }
             AppEvent::TargetCleaned {
+                failed_paths,
+                failed_bytes,
                 target_name,
                 reclaimed_bytes,
                 removed_entries,
@@ -129,6 +132,33 @@ pub async fn run_headless_with_discovery_errors(
                     eprintln!("{target_name}: {detail}");
                 }
                 if waiting_clean_finish && !json {
+                    if !failed_paths.is_empty() {
+                        println!(
+                            "{target_name}: {} bytes in {} affected paths (unreadable sizes unknown)",
+                            failed_bytes,
+                            failed_paths.len()
+                        );
+                        for path in &failed_paths {
+                            println!("  {}", path.display());
+                        }
+                    }
+                    if let Some((target, estimate, _)) = completed.get(&target_name) {
+                        println!(
+                            "{target_name}: {} {}",
+                            crate::i18n::msg::estimate_caveat(lang),
+                            crate::domain::format_bytes(*estimate)
+                        );
+                        if clean_mode == CleanMode::Execute && !target.has_measured_cleanup() {
+                            println!(
+                                "{target_name}: {}",
+                                match lang {
+                                    Language::English => "completed bytes not measured",
+                                    Language::Portuguese => "espaço recuperado não medido",
+                                }
+                            );
+                            continue;
+                        }
+                    }
                     print_target_cleaned(
                         &target_name,
                         reclaimed_bytes,
@@ -137,6 +167,14 @@ pub async fn run_headless_with_discovery_errors(
                         clean_mode,
                         lang,
                     );
+                }
+                if let Some((target, estimated, _)) = completed.get(&target_name) {
+                    if clean_mode == CleanMode::Execute && !target.is_command() {
+                        history::record_path_cleanup(target.resolved_path(), reclaimed_bytes);
+                    }
+                    cleanup_results.push(serde_json::json!({"target":target_name,"estimated_bytes":estimated,
+                        "freed": if clean_mode==CleanMode::DryRun {Some(0)} else { target.has_measured_cleanup().then_some(reclaimed_bytes) },
+                        "removed_entries":removed_entries,"errors":errors,"failed_bytes":failed_bytes,"failed_paths":failed_paths}));
                 }
             }
             AppEvent::CleaningProgress {
@@ -161,6 +199,7 @@ pub async fn run_headless_with_discovery_errors(
                 if waiting_clean_finish {
                     if json {
                         output::print_cleaning_finished_json(
+                            &cleanup_results,
                             cleaned_targets,
                             reclaimed_bytes,
                             errors,

@@ -59,8 +59,55 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Preview ordered cache targets; --apply performs the cleanup.
+    Clean(AutomationArgs),
+    /// Recheck free space after each target and stop once the goal is reached.
+    Ensure {
+        #[arg(long)]
+        free: String,
+        #[command(flatten)]
+        options: AutomationArgs,
+    },
+    /// Diagnose optional integrations and the state directory.
+    Doctor,
+    /// Preview or apply one maintenance action; run --help for targets.
+    Maintain {
+        #[arg(value_enum)]
+        target: crate::application::maintenance::Target,
+        /// Exact device/runtime ID, SDK package, or filesystem path to maintain.
+        item: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Execute the selected action instead of previewing it.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Install the bundled disk-hygiene skill for coding agents.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+    /// Inspect linked worktrees; remove only an explicitly selected eligible worktree.
+    Worktrees {
+        #[arg(long, default_value = crate::application::worktrees::DEFAULT_TICKET_PATTERN)]
+        ticket_regex: String,
+        #[arg(default_value = ".")]
+        repo: std::path::PathBuf,
+        #[arg(long, default_value_t = 30)]
+        stale_days: u64,
+        #[arg(long)]
+        remove: Option<std::path::PathBuf>,
+        #[arg(long, requires = "remove")]
+        apply: bool,
+    },
     /// Explain what is filling your disk and what to do about it (start here)
     Guide {
+        /// Compare the current full home report with the saved scan.
+        #[arg(long, conflicts_with_all = ["paths","background"])]
+        diff: bool,
+        /// Plan how to recover this much space without deleting anything.
+        #[arg(long, conflicts_with = "background")]
+        free: Option<String>,
         /// Folders to explore (default: your home, plus the temp dir when it
         /// is on the same disk)
         paths: Vec<String>,
@@ -88,6 +135,8 @@ pub enum Commands {
     },
     /// Quick disk health check (no scan); used by hooks and notifications
     Check {
+        /// Path on the volume to measure (default: home).
+        path: Option<std::path::PathBuf>,
         /// Agent hook mode: print context only when the disk is low
         #[arg(long, conflicts_with_all = ["notify", "json"])]
         hook: bool,
@@ -144,6 +193,41 @@ pub enum Commands {
         /// Minimum directory size to include (e.g. 100MB)
         #[arg(long = "min-size", default_value = "100MB")]
         min_size: String,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AutomationArgs {
+    #[arg(long, num_args = 1.., value_delimiter = ',', conflicts_with = "profile")]
+    pub targets: Vec<String>,
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long, conflicts_with = "dry_run")]
+    pub apply: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub guard_cmd: Option<String>,
+    #[arg(long)]
+    pub lock: Option<std::path::PathBuf>,
+    #[arg(long, requires = "lock")]
+    pub hold_lock: bool,
+    #[arg(long)]
+    pub home: Option<std::path::PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillAction {
+    Install {
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        #[arg(long)]
+        project: bool,
+        /// Write the files shown in the preview.
+        #[arg(long)]
+        apply: bool,
     },
 }
 

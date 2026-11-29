@@ -50,6 +50,11 @@ pub fn start_background_clean_with_cancel(
                 total_targets,
                 elapsed_seconds: 0,
             });
+            let mut failures = if mode == CleanMode::DryRun {
+                infra_cleaner::removal_warnings(&target)
+            } else {
+                Default::default()
+            };
             let result = {
                 let mut report_progress = |elapsed_seconds: u64| {
                     let _ = tx.send(AppEvent::CleaningProgress {
@@ -59,13 +64,14 @@ pub fn start_background_clean_with_cancel(
                         elapsed_seconds,
                     });
                 };
-                infra_cleaner::clean_target_with_progress(
+                infra_cleaner::clean_target_detailed(
                     &target,
                     estimated_bytes,
                     estimated_entries,
                     mode,
                     &mut report_progress,
                     &cancel,
+                    &mut failures,
                 )
             };
             cleaned_targets = cleaned_targets.saturating_add(1);
@@ -73,6 +79,8 @@ pub fn start_background_clean_with_cancel(
             errors = errors.saturating_add(result.errors);
 
             let _ = tx.send(AppEvent::TargetCleaned {
+                failed_paths: failures.failed_paths,
+                failed_bytes: failures.failed_bytes,
                 target_name: result.target.name.to_string(),
                 reclaimed_bytes: result.reclaimed_bytes,
                 removed_entries: result.removed_entries,
@@ -86,42 +94,6 @@ pub fn start_background_clean_with_cancel(
             reclaimed_bytes,
             errors,
             cancelled: cancel.load(Ordering::Relaxed),
-        });
-    })
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn start_background_privileged_clean(
-    tx: UnboundedSender<AppEvent>,
-    target: CleanTarget,
-) -> tokio::task::JoinHandle<()> {
-    tokio::task::spawn_blocking(move || {
-        let name = target.name.to_string();
-        let _ = tx.send(AppEvent::CleaningProgress {
-            target_name: name.clone(),
-            completed_targets: 0,
-            total_targets: 1,
-            elapsed_seconds: 0,
-        });
-        let result = crate::infrastructure::privileged::operation_for_target(&target)
-            .ok_or_else(|| "target has no approved privileged operation".to_string())
-            .and_then(crate::infrastructure::privileged::run_operation);
-        let (reclaimed_bytes, errors, error_detail) = match result {
-            Ok(()) => (0, 0, None),
-            Err(error) => (0, 1, Some(error)),
-        };
-        let _ = tx.send(AppEvent::TargetCleaned {
-            target_name: name,
-            reclaimed_bytes,
-            removed_entries: 0,
-            errors,
-            error_detail,
-        });
-        let _ = tx.send(AppEvent::CleaningFinished {
-            cleaned_targets: 1,
-            reclaimed_bytes,
-            errors,
-            cancelled: false,
         });
     })
 }

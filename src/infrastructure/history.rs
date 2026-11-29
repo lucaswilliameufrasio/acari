@@ -49,10 +49,56 @@ pub fn append_entry(line: &str) {
     set_restrictive_permissions(&path);
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PathCleanup {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub at: u64,
+    pub repository: Option<PathBuf>,
+}
+
+pub fn record_path_cleanup(path: PathBuf, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let repository = path
+        .parent()
+        .and_then(|parent| parent.ancestors().find(|d| d.join(".git").exists()))
+        .and_then(|dir| {
+            let git = dir.join(".git");
+            if git.is_dir() {
+                return Some(dir.to_owned());
+            }
+            super::explore::linked_worktree_repo(&git).flatten()
+        });
+    let event = PathCleanup {
+        path,
+        bytes,
+        repository,
+        at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    if let Ok(line) = serde_json::to_string(&event) {
+        append_entry(&format!("path-cleanup {line}"));
+    }
+}
+
 /// Read all history log entries (most recent last), or an empty vec if none.
 pub fn read_entries() -> Vec<String> {
+    read_entries_at(&history_path())
+}
+
+pub fn retained_entries() -> Vec<String> {
     let path = history_path();
-    match fs::read_to_string(&path) {
+    let mut entries = read_entries_at(&path.with_extension("log.old"));
+    entries.extend(read_entries_at(&path));
+    entries
+}
+
+fn read_entries_at(path: &std::path::Path) -> Vec<String> {
+    match fs::read_to_string(path) {
         Ok(content) => content
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -65,11 +111,14 @@ pub fn read_entries() -> Vec<String> {
 /// Remove the history log entirely.
 pub fn clear() -> std::io::Result<()> {
     let path = history_path();
-    if path.exists() {
-        fs::remove_file(&path)
-    } else {
-        Ok(())
+    for file in [path.with_extension("log.old"), path] {
+        if let Err(e) = fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 /// Path to the history log (exposed for tests and the `history` command).

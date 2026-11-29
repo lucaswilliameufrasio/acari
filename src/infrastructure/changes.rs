@@ -60,7 +60,23 @@ impl Change {
                     let backup = PathBuf::from(format!("{}.acari-bak", path.display()));
                     std::fs::copy(path, &backup).map_err(|e| format!("backup failed: {e}"))?;
                 }
-                std::fs::write(path, content).map_err(|e| e.to_string())
+                use std::io::Write;
+                let destination = if path.is_symlink() {
+                    path.canonicalize().map_err(|e| e.to_string())?
+                } else {
+                    path.clone()
+                };
+                let parent = destination.parent().ok_or("missing parent directory")?;
+                let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+                if let Ok(metadata) = destination.metadata() {
+                    tmp.as_file()
+                        .set_permissions(metadata.permissions())
+                        .map_err(|e| e.to_string())?;
+                }
+                tmp.write_all(content.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                tmp.persist(destination).map_err(|e| e.to_string())?;
+                Ok(())
             }
             Change::Run {
                 program,

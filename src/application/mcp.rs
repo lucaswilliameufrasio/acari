@@ -30,7 +30,7 @@ const GUIDE_ITEMS_PER_CATEGORY: usize = 8;
 
 const INSTRUCTIONS: &str = "acari explains what fills the user's disk and cleans it safely. \
 Start with disk_status (instant). For a breakdown use disk_guide: it returns the last saved \
-report when recent; refresh=true rescans the home folder and can take minutes. \
+report when recent; refresh=true rescans the configured roots and can take minutes. \
 Cleanup tools (clean_targets, delete_build_dir) default to dry_run=true: show the user what \
 would be freed and only call again with dry_run=false after the user explicitly agrees. \
 Games, media, downloads and app data are never deleted by acari: relay the finding's hint.";
@@ -49,18 +49,62 @@ impl Server {
     }
 
     /// Serve until stdin closes.
-    pub fn serve(&self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
-        for line in input.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
+    pub fn serve(&self, input: impl BufRead, output: impl Write + Send) -> std::io::Result<()> {
+        let output = std::sync::Mutex::new(output);
+        let respond = |response| -> std::io::Result<()> {
+            let mut writer = output
+                .lock()
+                .map_err(|_| std::io::Error::other("MCP output unavailable"))?;
+            writeln!(writer, "{response}")?;
+            writer.flush()
+        };
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let worker = scope.spawn(|| -> std::io::Result<()> {
+                for line in rx {
+                    if let Some(response) = self.handle_line(&line) {
+                        respond(response)?;
+                    }
+                }
+                Ok(())
+            });
+            for line in input.lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let request = serde_json::from_str::<Value>(&line).unwrap_or_default();
+                let messages = request
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(&request));
+                if messages.iter().any(|msg| {
+                    msg["method"] == "tools/call"
+                        && msg.pointer("/params/name").and_then(Value::as_str) == Some("disk_guide")
+                }) {
+                    if tx.try_send(line).is_err() {
+                        let mut errors: Vec<_> = messages
+                            .iter()
+                            .filter_map(|msg| msg.get("id"))
+                            .map(|id| error_response(id.clone(), -32000, "disk guide worker busy"))
+                            .collect();
+                        if !errors.is_empty() {
+                            if request.is_array() {
+                                respond(Value::Array(errors))?;
+                            } else {
+                                respond(errors.remove(0))?;
+                            }
+                        }
+                    }
+                } else if let Some(response) = self.handle_line(&line) {
+                    respond(response)?;
+                }
             }
-            if let Some(response) = self.handle_line(&line) {
-                writeln!(output, "{response}")?;
-                output.flush()?;
-            }
-        }
-        Ok(())
+            drop(tx);
+            worker
+                .join()
+                .map_err(|_| std::io::Error::other("disk guide worker failed"))?
+        })
     }
 
     /// Handle one JSON-RPC message; `None` for notifications.
@@ -124,6 +168,7 @@ impl Server {
             "clean_targets" => self.clean_targets(&args),
             "delete_build_dir" => delete_build_dir(&args),
             "cleanup_history" => Ok(cleanup_history(&args)),
+            "maintenance" => maintenance(&args),
             _ => Err(format!("unknown tool: {name}")),
         };
         match outcome {
@@ -167,7 +212,12 @@ impl Server {
         };
         let saved = guide::load_saved_report();
         let (report, source) = match saved {
-            Some(report) if !refresh && guide::report_age_days(&report) <= max_age => {
+            Some(report)
+                if !refresh
+                    && report.min_bytes.is_some()
+                    && guide::report_age_days(&report) <= max_age
+                    && !history_newer_than_report() =>
+            {
                 (report, "saved")
             }
             _ => {
@@ -270,7 +320,8 @@ impl Server {
             if target.requires_sudo {
                 refused.push(json!({
                     "target": target.name,
-                    "reason": "needs administrator rights; ask the user to run `acari` in a terminal",
+                    "reason": "requires_admin",
+                    "command": target.command.join(" "),
                 }));
             } else if target.is_dangerous() && !allow_dangerous {
                 refused.push(json!({
@@ -306,19 +357,54 @@ impl Server {
         let mut reclaimed_total = 0_u64;
         let mut errors_total = 0_u64;
         for s in &scanned {
-            let r = infra_cleaner::clean_target(&s.target, s.bytes, s.files, mode);
+            let mut failures = infra_cleaner::FailureDetails::default();
+            let volume_path = s.target.resolved_path().parent().map(Path::to_owned);
+            let free_space = || {
+                if dry_run || s.target.is_command() {
+                    return None;
+                }
+                crate::infrastructure::df::volume_usage(volume_path.as_deref()?)
+                    .map(|(_, _, free)| free)
+            };
+            let free_before = free_space();
+            let r = infra_cleaner::clean_target_detailed(
+                &s.target,
+                s.bytes,
+                s.files,
+                mode,
+                &mut |_| {},
+                &Default::default(),
+                &mut failures,
+            );
             reclaimed_total = reclaimed_total.saturating_add(r.reclaimed_bytes);
+            if !dry_run && !s.target.is_command() {
+                history::record_path_cleanup(s.target.resolved_path(), r.reclaimed_bytes);
+            }
             errors_total = errors_total.saturating_add(r.errors);
             results.push(json!({
                 "target": s.target.name,
-                "bytes": if dry_run { s.bytes } else { r.reclaimed_bytes },
+                "estimated_bytes": s.bytes,
+                "removed_entries": r.removed_entries,
+                "volume_free_change_bytes":free_before.zip(free_space()).map(|(old,new)|i128::from(new)-i128::from(old)),
+                "scan_errors": s.errors,
+                "likely_not_removable": dry_run.then(|| infra_cleaner::removal_warnings(&s.target)),
+                "note": "Open files on Unix can remain allocated after unlink. Unreadable directories have unknown size.",
+                "bytes": if dry_run { Some(s.bytes) } else { s.target.has_measured_cleanup().then_some(r.reclaimed_bytes) },
                 "errors": r.errors,
+                "freed": if dry_run { Some(0) } else { s.target.has_measured_cleanup().then_some(r.reclaimed_bytes) },
+                "failed_paths": failures.failed_paths,
+                "failed_bytes": failures.failed_bytes,
                 "error_detail": r.error_detail,
             }));
         }
         if !dry_run && !scanned.is_empty() {
+            let measured = if scanned.iter().all(|s| s.target.has_measured_cleanup()) {
+                reclaimed_total.to_string()
+            } else {
+                "unmeasured".into()
+            };
             history::append_entry(&format!(
-                "{} | Clean completed (mcp) | targets={} reclaimed={reclaimed_total} errors={errors_total}",
+                "{} | Clean completed (mcp) | targets={} reclaimed={measured} errors={errors_total}",
                 history::format_local_time(),
                 scanned.len()
             ));
@@ -326,11 +412,20 @@ impl Server {
         Ok(json!({
             "dry_run": dry_run,
             "results": results,
-            "total_bytes": if dry_run { scanned.iter().map(|s| s.bytes).sum::<u64>() } else { reclaimed_total },
+            "total_bytes": if dry_run { Some(scanned.iter().map(|s| s.bytes).sum::<u64>()) } else { scanned.iter().all(|s|s.target.has_measured_cleanup()).then_some(reclaimed_total) },
             "refused": refused,
             "unknown": unknown,
         }))
     }
+}
+
+fn history_newer_than_report() -> bool {
+    let modified = |path: PathBuf| path.metadata().and_then(|m| m.modified()).ok();
+    modified(history::log_path())
+        .zip(modified(crate::infrastructure::state::path_of(
+            guide::SAVED_REPORT,
+        )))
+        .is_some_and(|(history, report)| history > report)
 }
 
 struct Scanned {
@@ -440,6 +535,7 @@ fn list_targets() -> Value {
     let cfg = target_config::load_config();
     let targets = prepare_targets(&[], &[], &cfg.custom_targets);
     json!({
+        "maintenance_targets": maintenance_names(),
         "targets": targets.iter().map(|t| json!({
             "name": t.name,
             "path": if t.is_command() { Value::Null } else { json!(t.path) },
@@ -450,6 +546,45 @@ fn list_targets() -> Value {
             "custom": t.is_custom(),
         })).collect::<Vec<_>>(),
     })
+}
+
+fn maintenance_names() -> Vec<String> {
+    use clap::ValueEnum;
+    crate::application::maintenance::Target::value_variants()
+        .iter()
+        .filter_map(|t| t.to_possible_value().map(|v| v.get_name().to_owned()))
+        .collect()
+}
+
+fn maintenance(args: &Value) -> Result<Value, String> {
+    let target = args["target"]
+        .as_str()
+        .ok_or("missing maintenance target")?;
+    if !maintenance_names().iter().any(|name| name == target) {
+        return Err("unknown maintenance target".into());
+    }
+    let dry_run = match args.get("dry_run") {
+        None => true,
+        Some(v) => v.as_bool().ok_or("dry_run must be boolean")?,
+    };
+    let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    cmd.args(["maintain", target]);
+    if !dry_run {
+        cmd.arg("--apply");
+    }
+    if let Some(days) = args.get("days") {
+        cmd.arg("--days")
+            .arg(days.as_u64().ok_or("days must be an integer")?.to_string());
+    }
+    if let Some(item) = args.get("item") {
+        cmd.arg("--")
+            .arg(item.as_str().ok_or("item must be a string")?);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(json!({"target":target,"dry_run":dry_run,"details":String::from_utf8_lossy(&out.stdout)}))
 }
 
 /// Validate that `path` is a regenerable project build directory: a known
@@ -497,19 +632,43 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         |_| {},
     );
     let bytes = data.dirs.get(&path).map_or(0, |s| s.bytes);
+    let target = CleanTarget {
+        name: "Project build".into(),
+        path: path
+            .to_str()
+            .ok_or("invalid build directory path")?
+            .to_owned()
+            .into(),
+        delete_entire: true,
+        ..Default::default()
+    };
+    let mut failures = infra_cleaner::FailureDetails::default();
+    let r = infra_cleaner::clean_target_detailed(
+        &target,
+        bytes,
+        0,
+        if dry_run {
+            CleanMode::DryRun
+        } else {
+            CleanMode::Execute
+        },
+        &mut |_| {},
+        &Default::default(),
+        &mut failures,
+    );
     if !dry_run {
-        std::fs::remove_dir_all(&path).map_err(|e| format!("delete failed: {e}"))?;
-        history::append_entry(&format!(
-            "{} | Build folder deleted (mcp) | path={} reclaimed={bytes}",
-            history::format_local_time(),
-            path.display()
-        ));
+        history::record_path_cleanup(path.clone(), r.reclaimed_bytes);
     }
     Ok(json!({
         "dry_run": dry_run,
         "path": path,
         "kind": kind,
         "bytes": bytes,
+        "freed": if dry_run {0} else {r.reclaimed_bytes},
+        "errors": r.errors,
+        "error_detail": r.error_detail,
+        "failed_paths": failures.failed_paths,
+        "failed_bytes": failures.failed_bytes,
     }))
 }
 
@@ -523,6 +682,16 @@ fn cleanup_history(args: &Value) -> Value {
 fn tool_definitions() -> Value {
     let categories = guide::category_slugs();
     json!([
+        {
+            "name":"maintenance","title":"App-specific maintenance",
+            "description":"Preview an app maintenance target from list_targets. Explain the selection and obtain confirmation before dry_run=false. Never prunes Docker volumes.",
+            "inputSchema":{"type":"object","required":["target"],"properties":{
+                "target":{"type":"string","enum":maintenance_names()},
+                "item":{"type":"string","description":"Exact path, ID, SDK package or version required by the selected target."},
+                "days":{"type":"integer","minimum":0},
+                "dry_run":{"type":"boolean","default":true}
+            }}
+        },
         {
             "name": "disk_status",
             "title": "Disk status",
@@ -581,7 +750,7 @@ fn tool_definitions() -> Value {
         {
             "name": "clean_targets",
             "title": "Clean targets",
-            "description": "Clean acari targets. dry_run defaults to true: report what would be freed. Only pass dry_run=false after the user agrees. Dangerous targets also need allow_dangerous=true; targets needing sudo are refused (the user must run acari in a terminal).",
+            "description": "Clean acari targets. dry_run defaults to true. Only apply after the user agrees. Dangerous targets need allow_dangerous=true; administrator operations are report-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -625,7 +794,7 @@ pub fn run_mcp(lang: Language) -> anyhow::Result<()> {
     let server = Server::new(lang);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    server.serve(stdin.lock(), stdout.lock())?;
+    server.serve(stdin.lock(), stdout)?;
     Ok(())
 }
 

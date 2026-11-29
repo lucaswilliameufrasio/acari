@@ -38,6 +38,7 @@ struct TargetState {
     removed_entries: u64,
     clean_errors: u64,
     reclaimed_bytes: u64,
+    unmeasured: bool,
     /// True when this target's displayed bytes are only the remainder not
     /// covered by nested targets (e.g. User Caches minus its children).
     remainder: bool,
@@ -420,81 +421,15 @@ fn run_loop(
                         } else {
                             CleanMode::Execute
                         };
-                        dispatch_clean_execution(
-                            &selected,
+                        let cancel = new_cancellation_token();
+                        let h = start_background_clean_with_cancel(
+                            res.tx.clone(),
+                            selected.clone(),
                             mode,
-                            || -> Result<()> {
-                                restore_terminal(terminal)?;
-                                let mut reclaimed_bytes = 0_u64;
-                                let mut errors = 0_u64;
-                                println!("{}", msg::sudo_terminal_cleaning(lang));
-                                for (target, bytes, files) in &selected {
-                                    println!("  {}", target.name);
-                                    let mut progress = |_| {};
-                                    let result =
-                                        crate::infrastructure::cleaner::clean_target_with_progress(
-                                            target,
-                                            *bytes,
-                                            *files,
-                                            mode,
-                                            &mut progress,
-                                            &new_cancellation_token(),
-                                        );
-                                    reclaimed_bytes =
-                                        reclaimed_bytes.saturating_add(result.reclaimed_bytes);
-                                    errors = errors.saturating_add(result.errors);
-                                    handle_event(
-                                        &mut rows,
-                                        &mut by_name,
-                                        &mut finished_targets,
-                                        &mut total_scanned_bytes,
-                                        &mut phase,
-                                        &mut status_line,
-                                        AppEvent::TargetCleaned {
-                                            target_name: result.target.name.to_string(),
-                                            reclaimed_bytes: result.reclaimed_bytes,
-                                            removed_entries: result.removed_entries,
-                                            errors: result.errors,
-                                            error_detail: result.error_detail,
-                                        },
-                                        dry_run,
-                                        lang,
-                                        &mut error_popups,
-                                    );
-                                }
-                                *terminal = setup_terminal()?;
-                                handle_event(
-                                    &mut rows,
-                                    &mut by_name,
-                                    &mut finished_targets,
-                                    &mut total_scanned_bytes,
-                                    &mut phase,
-                                    &mut status_line,
-                                    AppEvent::CleaningFinished {
-                                        cleaned_targets: selected.len() as u64,
-                                        reclaimed_bytes,
-                                        errors,
-                                        cancelled: false,
-                                    },
-                                    dry_run,
-                                    lang,
-                                    &mut error_popups,
-                                );
-                                Ok(())
-                            },
-                            || {
-                                let cancel = new_cancellation_token();
-                                let h = start_background_clean_with_cancel(
-                                    res.tx.clone(),
-                                    selected.clone(),
-                                    mode,
-                                    cancel.clone(),
-                                );
-                                clean_handle = Some(h);
-                                clean_cancel = Some(cancel);
-                                Ok(())
-                            },
-                        )?;
+                            cancel.clone(),
+                        );
+                        clean_handle = Some(h);
+                        clean_cancel = Some(cancel);
                     }
                 }
             }
@@ -530,25 +465,10 @@ fn clean_target_status(state: &TargetState) -> String {
         String::from("clean:--")
     } else if state.clean_errors > 0 {
         String::from("clean:err")
+    } else if state.unmeasured {
+        String::from("clean:n/a")
     } else {
         format!("clean:{}", format_bytes(state.reclaimed_bytes))
-    }
-}
-
-fn should_suspend_terminal_for_sudo(selected: &[(CleanTarget, u64, u64)], mode: CleanMode) -> bool {
-    mode == CleanMode::Execute && selected.iter().any(|(target, _, _)| target.requires_sudo)
-}
-
-fn dispatch_clean_execution<T>(
-    selected: &[(CleanTarget, u64, u64)],
-    mode: CleanMode,
-    run_interactive: impl FnOnce() -> T,
-    run_background: impl FnOnce() -> T,
-) -> T {
-    if should_suspend_terminal_for_sudo(selected, mode) {
-        run_interactive()
-    } else {
-        run_background()
     }
 }
 
@@ -621,6 +541,8 @@ fn handle_event(
             );
         }
         AppEvent::TargetCleaned {
+            failed_paths,
+            failed_bytes,
             target_name,
             reclaimed_bytes,
             removed_entries,
@@ -628,7 +550,8 @@ fn handle_event(
             error_detail,
         } => {
             if let Some(idx) = by_name.get(&target_name).copied() {
-                let (_, state) = &mut rows[idx];
+                let (target, state) = &mut rows[idx];
+                state.unmeasured = !is_dry_run && !target.has_measured_cleanup();
                 state.cleaned = true;
                 state.reclaimed_bytes = reclaimed_bytes;
                 state.removed_entries = removed_entries;
@@ -636,6 +559,17 @@ fn handle_event(
             }
             if let Some(detail) = error_detail {
                 error_popups.push_back(detail);
+            }
+            if !failed_paths.is_empty() {
+                error_popups.push_back(format!(
+                    "{} bytes · {}",
+                    failed_bytes,
+                    failed_paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
             }
         }
         AppEvent::CleaningProgress {
@@ -662,9 +596,17 @@ fn handle_event(
         } => {
             *phase = Phase::Finished;
             let tmpl = msg::tui_finished_status(lang);
+            let measured = if rows.iter().any(|(_, s)| s.cleaned && s.unmeasured) {
+                match lang {
+                    Language::Portuguese => "não medido".into(),
+                    Language::English => "not measured".into(),
+                }
+            } else {
+                format_bytes(reclaimed_bytes)
+            };
             *status_line = tmpl
                 .replace("{done}", &done.to_string())
-                .replace("{reclaimed}", &format_bytes(reclaimed_bytes))
+                .replace("{reclaimed}", &measured)
                 .replace("{errors}", &errors.to_string());
             if cancelled {
                 *status_line = format!("{} ({})", status_line, msg::cleaning_cancelled(lang));
@@ -1053,7 +995,11 @@ fn draw_ui(
             let clean_mark = clean_target_status(state);
 
             let cmd_label = if target.is_command() { " [cmd]" } else { "" };
-            let sudo_label = if target.requires_sudo { " [sudo]" } else { "" };
+            let sudo_label = if target.requires_sudo {
+                " [requires_admin]"
+            } else {
+                ""
+            };
             let danger_label = if target.is_dangerous() {
                 " [dangerous]"
             } else {
@@ -1195,7 +1141,6 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use crate::application::cleaner::CleanMode;
     use crate::domain::{AppEvent, CleanTarget, TargetOrigin};
     use crate::i18n::Language;
 
@@ -1203,8 +1148,8 @@ mod tests {
 
     use super::{
         Phase, SortMode, TargetState, UiCommand, block_incomplete_discovery, clean_target_status,
-        dispatch_clean_execution, draw_ui, format_scanning_label, handle_error_popup_key,
-        handle_event, handle_key, should_suspend_terminal_for_sudo, visible_target_list,
+        draw_ui, format_scanning_label, handle_error_popup_key, handle_event, handle_key,
+        visible_target_list,
     };
     use crate::ui::resolve_scroll;
 
@@ -1289,6 +1234,8 @@ mod tests {
             &mut status,
             AppEvent::TargetCleaned {
                 target_name: String::from("A"),
+                failed_paths: vec![],
+                failed_bytes: 0,
                 reclaimed_bytes: 0,
                 removed_entries: 0,
                 errors: 1,
@@ -1314,6 +1261,8 @@ mod tests {
             &mut status,
             AppEvent::TargetCleaned {
                 target_name: String::from("A"),
+                failed_paths: vec![],
+                failed_bytes: 0,
                 reclaimed_bytes: 10,
                 removed_entries: 1,
                 errors: 0,
@@ -1372,49 +1321,6 @@ mod tests {
                 ..TargetState::default()
             }),
             "clean:err"
-        );
-    }
-
-    #[test]
-    fn sudo_targets_suspend_tui_only_for_real_cleaning() {
-        let mut selected = build_rows()
-            .into_iter()
-            .map(|(target, _)| (target, 0, 0))
-            .collect::<Vec<_>>();
-        selected[0].0.requires_sudo = true;
-
-        assert!(should_suspend_terminal_for_sudo(
-            &selected,
-            CleanMode::Execute
-        ));
-        assert!(!should_suspend_terminal_for_sudo(
-            &selected,
-            CleanMode::DryRun
-        ));
-        selected[0].0.requires_sudo = false;
-        assert!(!should_suspend_terminal_for_sudo(
-            &selected,
-            CleanMode::Execute
-        ));
-
-        selected[0].0.requires_sudo = true;
-        assert_eq!(
-            dispatch_clean_execution(
-                &selected,
-                CleanMode::Execute,
-                || "interactive",
-                || "background"
-            ),
-            "interactive"
-        );
-        assert_eq!(
-            dispatch_clean_execution(
-                &selected,
-                CleanMode::DryRun,
-                || "interactive",
-                || "background"
-            ),
-            "background"
         );
     }
 

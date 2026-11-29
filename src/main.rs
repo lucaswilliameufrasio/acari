@@ -320,6 +320,8 @@ fn run_guide_command(
     all: bool,
     json: bool,
     background: bool,
+    diff: bool,
+    free: Option<&str>,
     lang: Language,
 ) -> Result<()> {
     use acari::application::guide::{self, GuideOptions};
@@ -347,6 +349,10 @@ fn run_guide_command(
         per_category: if all { 0 } else { 5 },
         show_progress: !json,
         background,
+        diff,
+        free_goal: free
+            .map(|s| parse_human_size(s).with_context(|| format!("invalid --free value: {s}")))
+            .transpose()?,
     };
     guide::run_guide(&opts, json, lang)
 }
@@ -355,6 +361,7 @@ fn run_guide_command(
 async fn main() -> Result<()> {
     let lang = detect_language();
     let cli = Cli::parse();
+    acari::application::commands::require_unprivileged_user()?;
 
     if cli.desktop {
         return acari::ui::desktop::run_desktop();
@@ -362,8 +369,107 @@ async fn main() -> Result<()> {
 
     if let Some(cmd) = &cli.command {
         match cmd {
-            Commands::Check { hook, notify, json } => {
-                use acari::application::check::{CheckMode, run_check};
+            Commands::Clean(options) => {
+                std::process::exit(acari::application::automation::run(options, None)?)
+            }
+            Commands::Ensure { free, options } => {
+                let goal = acari::infrastructure::exec::parse_human_size(free)
+                    .filter(|n| *n > 0)
+                    .context("expected positive --free size, e.g. 10GiB")?;
+                std::process::exit(acari::application::automation::run(options, Some(goal))?)
+            }
+            Commands::Doctor => {
+                use acari::infrastructure::{agents, schedule, state};
+                let home = dirs::home_dir().context("home directory unavailable")?;
+                let data = state::data_dir();
+                let parent = data
+                    .ancestors()
+                    .find(|p| p.is_dir())
+                    .context("missing state directory parent")?;
+                match tempfile::NamedTempFile::new_in(parent) {
+                    Ok(_) => println!("State {}: writable", data.display()),
+                    Err(e) => println!(
+                        "State {}: {e}; check permissions or ACARI_DATA_HOME",
+                        data.display()
+                    ),
+                }
+                for job in [schedule::Job::Check, schedule::Job::Report] {
+                    println!(
+                        "{job:?} schedule installed: {}; active: {:?} (acari setup reminders)",
+                        schedule::is_installed(&home, job),
+                        schedule::is_active(job)
+                    );
+                }
+                for agent in agents::detect(&home) {
+                    println!(
+                        "{}: {:?} (acari setup agents)",
+                        agent.name(),
+                        agents::status(agent, &home)
+                    );
+                }
+                return Ok(());
+            }
+            Commands::Maintain {
+                target,
+                item,
+                days,
+                apply,
+            } => {
+                acari::application::maintenance::run(*target, item.as_deref(), *days, *apply)?;
+                return Ok(());
+            }
+            Commands::Skill {
+                action: acari::config::SkillAction::Install { global, apply, .. },
+            } => {
+                let base = if *global {
+                    dirs::home_dir().context("home directory unavailable")?
+                } else {
+                    std::env::current_dir()?
+                };
+                let content = include_str!("../skills/disk-hygiene/SKILL.md");
+                for root in [".agents/skills", ".claude/skills"] {
+                    let path = base.join(root).join("disk-hygiene/SKILL.md");
+                    println!("{}", path.display());
+                    if *apply {
+                        std::fs::create_dir_all(path.parent().context("missing skill directory")?)?;
+                        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                        std::io::Write::write_all(&mut tmp, content.as_bytes())?;
+                        if let Err(err) = tmp.persist_noclobber(&path)
+                            && std::fs::read(&path).ok().as_deref() != Some(content.as_bytes())
+                        {
+                            anyhow::bail!("could not install {}: {err}", path.display());
+                        }
+                    }
+                }
+                if !apply {
+                    println!("Preview only; pass --apply to install.");
+                }
+                return Ok(());
+            }
+            Commands::Worktrees {
+                ticket_regex,
+                repo,
+                stale_days,
+                remove,
+                apply,
+            } => {
+                let list = acari::application::worktrees::inspect_with_pattern(
+                    repo,
+                    *stale_days,
+                    remove.as_deref(),
+                    *apply,
+                    ticket_regex,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(());
+            }
+            Commands::Check {
+                hook,
+                notify,
+                json,
+                path,
+            } => {
+                use acari::application::check::{CheckMode, run_check_at};
                 let mode = if *hook {
                     CheckMode::Hook
                 } else if *notify {
@@ -373,7 +479,7 @@ async fn main() -> Result<()> {
                 } else {
                     CheckMode::Human
                 };
-                run_check(mode, lang)?;
+                run_check_at(mode, lang, path.as_deref())?;
                 return Ok(());
             }
             Commands::Mcp => {
@@ -389,6 +495,8 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             Commands::Guide {
+                diff,
+                free,
                 paths,
                 min_size,
                 stale_days,
@@ -405,6 +513,8 @@ async fn main() -> Result<()> {
                     *all,
                     *json,
                     *background,
+                    *diff,
+                    free.as_deref(),
                     lang,
                 )?;
                 return Ok(());

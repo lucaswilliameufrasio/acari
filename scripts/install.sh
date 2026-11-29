@@ -14,7 +14,6 @@ REPO=""
 TAG="latest"
 BIN_DIR="${HOME}/.local/bin"
 FORCE=""
-INSTALL_PRIVILEGED_HELPER=""
 
 usage() {
   cat <<USAGE
@@ -28,7 +27,6 @@ Options:
   --tag       Release tag (default: latest)
   --bin-dir   Install directory (default: ~/.local/bin)
   --force     Remove old installations without prompting
-  --install-privileged-helper  Install the Linux/macOS authorization helper (requires sudo)
   -h, --help  Show this help
 USAGE
 }
@@ -49,10 +47,6 @@ while [ "$#" -gt 0 ]; do
       ;;
     --force)
       FORCE="yes"
-      shift
-      ;;
-    --install-privileged-helper)
-      INSTALL_PRIVILEGED_HELPER="yes"
       shift
       ;;
     -h|--help)
@@ -214,41 +208,6 @@ cleanup_old_binary() {
 
 install_bin "${TMP_DIR}/acari" "${BIN_DIR}/acari"
 install_bin "${TMP_DIR}/headless_cleaner" "${BIN_DIR}/headless_cleaner"
-
-if [ -n "$INSTALL_PRIVILEGED_HELPER" ]; then
-  HELPER_SRC="${TMP_DIR}/acari-privileged-helper"
-  if [ ! -f "$HELPER_SRC" ]; then
-    echo "Missing binary in archive: acari-privileged-helper" >&2
-    exit 1
-  fi
-  case "$OS" in
-    Linux)
-      if ! command -v pkexec >/dev/null 2>&1; then
-        echo "pkexec is required to use the Linux privileged helper." >&2
-        exit 1
-      fi
-      HELPER_DIR="/usr/local/libexec/acari"
-      HELPER_NAME="acari-privileged-helper"
-      HELPER_GROUP="root"
-      ;;
-    Darwin)
-      HELPER_DIR="/Library/PrivilegedHelperTools"
-      HELPER_NAME="com.acari.privileged-helper"
-      HELPER_GROUP="wheel"
-      ;;
-    *)
-      echo "The privileged helper is supported only on Linux and macOS." >&2
-      exit 1
-      ;;
-  esac
-  if [ "$OS" = "Linux" ]; then
-    echo "Installing the allowlisted helper to ${HELPER_DIR} (system authorization required)."
-  else
-    echo "Installing the allowlisted helper to ${HELPER_DIR} (administrator authorization required)."
-  fi
-  sudo install -d -o root -g "$HELPER_GROUP" -m 0755 "$HELPER_DIR"
-  sudo install -o root -g "$HELPER_GROUP" -m 0755 "$HELPER_SRC" "${HELPER_DIR}/${HELPER_NAME}"
-fi
 
 echo "Installed binaries to: ${BIN_DIR}"
 

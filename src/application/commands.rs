@@ -1,3 +1,12 @@
+pub fn require_unprivileged_user() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "run acari as the owning user, without elevation"
+    );
+    Ok(())
+}
+
 use anyhow::{Result, bail};
 use std::path::Component;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};

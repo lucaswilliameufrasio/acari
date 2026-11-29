@@ -29,8 +29,36 @@ pub fn write_json<T: Serialize>(name: &str, value: &T) -> std::io::Result<()> {
 }
 
 pub fn read_json_at<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let content = std::fs::read(path).ok()?;
-    serde_json::from_slice(&content).ok()
+    try_read_json_at(path).ok().flatten()
+}
+
+pub fn try_read_json_at<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    let content = match std::fs::read(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    serde_json::from_slice(&content)
+        .map(Some)
+        .map_err(std::io::Error::other)
+}
+
+/// Serialize the full read/modify/write transaction across CLI and MCP processes.
+pub fn with_file_lock<T>(
+    path: &Path,
+    operation: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    operation()
 }
 
 /// Write atomically (temp file + rename) so readers never see half a file.
@@ -38,19 +66,46 @@ pub fn write_json_at<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Unique temp name: a hook and a timer may write the same file at once.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let tmp = path.with_extension(format!("{}-{nanos}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    serde_json::to_writer(&mut tmp, value).map_err(std::io::Error::other)?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_transactions_preserve_both_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("samples.json");
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    with_file_lock(path, || {
+                        let mut entries = try_read_json_at::<Vec<u32>>(path)?.unwrap_or_default();
+                        entries.push(n);
+                        write_json_at(path, &entries)
+                    })
+                    .unwrap()
+                });
+            }
+        });
+        let mut values: Vec<u32> = read_json_at(&path).unwrap();
+        values.sort_unstable();
+        assert_eq!(values, (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn distinguishes_bad_report_from_first_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        assert!(try_read_json_at::<u64>(&path).unwrap().is_none());
+        std::fs::write(&path, "{").unwrap();
+        assert!(try_read_json_at::<u64>(&path).is_err());
+    }
 
     #[test]
     fn round_trips_json_in_given_dir() {

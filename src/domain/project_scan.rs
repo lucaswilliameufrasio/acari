@@ -29,6 +29,7 @@ const BUILTIN_PATTERNS: &[&str] = &[
     ".mypy_cache",
     "obj",
     ".dart_tool",
+    "DerivedData",
     ".packages",
     ".pub",
     "Temp",

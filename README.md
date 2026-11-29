@@ -21,7 +21,7 @@ This TUI does exactly the same thing to your SSD. It ignores the superficial fil
 * **Docker-Safe:** Uses Docker's supported prune command and never recursively deletes Docker's live storage directories.
 * **Environment Variables:**
   - `ACARI_CONFIG_HOME`: override config directory (`$ACARI_CONFIG_HOME/acari/config.toml`)
-  - `ACARI_DATA_HOME`: override data directory (`$ACARI_DATA_HOME/acari/history.log`)
+   - `ACARI_DATA_HOME`: override data directory (`$ACARI_DATA_HOME/history.log`)
   - `XDG_CONFIG_HOME`: fallback config directory (Linux, if `ACARI_CONFIG_HOME` not set)
    - `ACARI_COMMAND_TIMEOUT_SECS`: timeout for command targets (default: 1800 seconds)
 
@@ -33,10 +33,10 @@ macOS's **System Data** (formerly "Other" in older versions) is a catch-all cate
 |---|---|---|
 | **APFS Time Machine local snapshots** | 5–100 GB | `Time Machine Local Snapshots` |
 | **Xcode DerivedData** | 1–20 GB | `Xcode DerivedData` |
-| **Xcode Archives** | 1–10 GB | `Xcode Archives` |
-| **iOS Simulator Runtimes** | 5–30 GB each | `iOS Simulator Runtimes` |
+| **Xcode Archives** | 1–10 GB | `maintain xcode-archive` |
+| **iOS Simulator Runtimes** | 5–30 GB each | `acari maintain simulator-runtime <image-uuid>` |
 | **iOS Device Backups** | 5–50 GB | `iOS Device Backups` |
-| **iOS DeviceSupport** | 1–5 GB | `iOS DeviceSupport` |
+| **iOS DeviceSupport** | 1–5 GB | `maintain xcode-device-support` |
 | **User Caches + Logs** | 1–10 GB | `User Caches`, `User Logs` |
 | **Trash** | 0.1–50 GB | `Trash` |
 | **XDG/Homebrew caches** | 0.5–5 GB | `Homebrew Cache`, etc. |
@@ -44,19 +44,39 @@ macOS's **System Data** (formerly "Other" in older versions) is a catch-all cate
 
 Run `acari` — all detected targets appear with their sizes. Select what you want and press Enter to clean. Command targets (like APFS snapshots) show a `[cmd]` badge and execute system commands instead of deleting files.
 
-**Note:** APFS snapshots may require `sudo`. Enter your password when prompted.
+System cleanup requiring administrator privileges is report-only; Acarí does not request elevation.
+
+### Headless cleanup and space checks
+
+`acari clean --targets "Go Build Cache" "NPM Cache" --json` previews the
+targets in order. Add `--apply` for actual cleanup. `ensure` measures free
+space on the invoking user's home volume after each target and stops when
+the goal is met. Example for a pre-build or pre-deploy hook:
+
+```sh
+acari ensure --free 20GiB --profile dev-workstation --apply \
+  --lock "$HOME/.build.lock" --hold-lock --guard-cmd './may-clean' --json
+```
+
+`--lock` alone checks for an existing lock. `--hold-lock` creates the lock
+exclusively and removes it on return; cooperating callers must respect it.
+An interrupted process may leave a lock: verify its owner has stopped before
+removing it. A nonzero guard result blocks removal. File cleanup in these
+commands requires `lsof` to confirm inactivity. `--home` must match the home
+of the invoking account. Exit codes: **0** success, **1** error, **2** free
+space below goal (including previews), **3** lock or guard blocked cleanup.
+
+Built-in profiles: `dev-workstation`, `macos-build-host`, `linux-build-host`.
+Override by placing a TOML file in `~/.config/acari/profiles/` (or the XDG
+configuration directory), for example `targets = ["Go Build Cache", "NPM Cache"]`.
+The JSON field `schema_version` identifies the clean, ensure and guide format.
+For age- or item-specific maintenance, use an inline table in the same ordered
+list: `targets = ["Go Build Cache", { maintenance = "docker-builder", days = 30 }]`.
+`item` accepts the same exact identifier or path as `acari maintain`.
 
 ### Docker cleanup semantics
 
-`Docker System Prune` runs `docker system prune -a --force`. It removes unused containers,
-images, networks, and the default builder cache, but it does **not** remove volumes or the
-cache of separate `docker-container` Buildx builders. Those categories must be inspected and
-cleaned with their own Docker commands:
-
-```bash
-docker volume prune
-docker buildx prune -a --builder <builder>
-```
+Use `acari maintain docker-images` to preview dangling image cleanup. Docker preserves images referenced by containers, including stopped containers. Tagged images and volumes are never pruned.
 
 Acarí never recursively deletes `/var/lib/docker`, `overlay2`, or another Docker data root.
 Those directories are owned by the Docker daemon and direct deletion can corrupt containers
@@ -72,13 +92,10 @@ that can silently consume gigabytes:
 |---|---|
 | JS/Python runtimes | `Bun Cache`, `Bun Install Cache`, `Deno Cache`, `pnpm Cache`, `Yarn Cache`, `pip Cache`, `NPM Cache` |
 | Rust / Go / .NET | `Cargo Registry`, `Cargo Git Checkouts`, `Go Build Cache`, `Go Module Cache`, `NuGet Cache` |
-| Apple toolchain | `CocoaPods Cache`, `SwiftPM Cache`, `macOS Diagnostic Reports`, `iOS Simulators Reset` |
+| Apple toolchain | `CocoaPods Cache`, `SwiftPM Cache`, `macOS Diagnostic Reports` |
 | Apps | `Spotify Cache`, `Slack Cache`, `Discord Cache`, `VS Code Cache`, `VS Code ShipIt Cache` |
 | Mobile toolchains | `Android AVD Emulators` (dangerous), `Android SDK System Images`, `FVM Flutter SDKs`, `Dart Analysis Cache` |
 | AI / tool managers | `Hugging Face Cache`, `Ollama Models`, `Mise Toolchains` (dangerous) |
-
-`iOS Simulators Reset` is a dangerous command target that runs
-`xcrun simctl erase all` to wipe every local simulator device.
 
 ## 🚀 Getting Started
 
@@ -92,15 +109,6 @@ Quick install from GitHub Releases (curl | sh):
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lucaswilliameufrasio/acari/main/scripts/install.sh | \
   sh -s -- --repo lucaswilliameufrasio/acari
-```
-
-On Linux or macOS, add `--install-privileged-helper` to install the constrained
-helper in a root-owned system directory using `sudo`; this is optional and
-enables only the allowlisted privileged desktop operations for that platform:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/lucaswilliameufrasio/acari/main/scripts/install.sh | \
-  sh -s -- --repo lucaswilliameufrasio/acari --install-privileged-helper
 ```
 
 Install a specific version:
@@ -119,6 +127,12 @@ cargo run --release
 ```
 
 ### Upgrade
+
+There is no built-in self-updater (`install-updater = false`). The custom
+`scripts/install.sh` replaces binaries and does not maintain cargo-dist's
+`acari-receipt.json`. If you installed with the generated cargo-dist installer,
+upgrade with that installer to keep its receipt in sync. Check the executable
+actually on `PATH` with `command -v acari` and `acari --version`.
 
 Re-run the installer to overwrite the existing binary:
 
@@ -145,6 +159,49 @@ acari --version
 acari guide     # where did my disk go? findings by category, with next steps
 acari setup     # guided configuration; re-run any time (or: acari setup projects)
 ```
+
+### Prevention and targeted maintenance
+
+`acari guide --diff` compares complete home reports; `acari guide --free 20GB`
+plans a recovery goal. Neither deletes files. `acari check <path>` checks the
+volume containing that path. `acari doctor` inspects installation and integration
+status. A `recurring` guide finding means the same build output has been cleaned
+at least twice within seven days; its historical total is separate from its current size.
+
+Install the bundled [disk-hygiene skill](skills/disk-hygiene/SKILL.md) for Claude
+Code and compatible agents: `acari skill install --project` previews the files,
+`acari skill install --project --apply` writes them; use `--global` for the home
+directory. Set `[alerts] min_free_percent = 60` for a goal of ≤40% used.
+
+`acari worktrees [repo]` classifies linked worktrees. Preview one removal with
+`--remove <path>` and confirm it with `--apply`. DEV includes dirty, untracked
+or unpublished work; clean recent unmerged work is ACTIVE. Git removal never uses force.
+
+`acari maintain <target> [item]` previews; add `--apply` to execute that selection:
+
+| Target | Selection / owner |
+|---|---|
+| `pnpm-store`, `docker-images` | `pnpm store path` / `pnpm store prune`; `docker system df` / unused images only, including when connected to OrbStack. No volume pruning. |
+| `simulator-unavailable`, `simulator-device` | Unavailable devices or one shutdown device UDID. |
+| `simulator-runtime`, `simulator-orphan` | One runtime image UUID or an unregistered device UUID; check device state and registry first. |
+| `simulator-runtime-candidates` | Ask `simctl` for **dry-run** lists of unusable and outdated runtimes. For removal select one UUID; active, newest and recently used runtimes are protected. |
+| `gradle-distribution`, `gradle-daemon` | One `gradle-VERSION-bin` / `-all` distribution or daemon version. Configure **all** project roots before pruning distributions. |
+| `android-package` | One installed `ndk;VERSION`, `build-tools;VERSION` or `platforms;android-N` via sdkmanager. Quote the package name. |
+| `agent-temp` | One idle temp directory under the agent's temp root, older than `--days N`. Requires `lsof`. |
+| `docker-builder`, `docker-containers`, `podman-containers` | Filter unused Docker build cache by age, or containers by time since exit (`--days`). No volumes. |
+| `podman-images` | Dangling images only, using the invoking user's Podman. |
+| `tart-vm`, `lima-vm` | One exact local VM name confirmed stopped by the manager. |
+| `vm-inventory` | Read-only status from Tart, Lima, Colima, OrbStack, UTM or Docker Desktop. OrbStack's delete command can stop a running machine, so Acarí does not invoke it. |
+| `build-artifact`, `xcode-archive` | One old mobile package or `.xcarchive` under a configured project root or Xcode Archives; verify inactivity before removal. |
+| `sqlite` | One existing offline database with free pages. Close the app first; VACUUM requires temporary disk space. |
+
+The MCP exposes the same targets through `maintenance` (`dry_run: true` by
+default). In `clean_targets`, `estimated_bytes` is the preview; `freed` counts
+removed file lengths or a supported command's reclaimed-space report. An
+unmeasured command returns `null`. `failed_bytes` covers measurable failures;
+the size of an inaccessible directory is unknown. `volume_free_change_bytes`
+is an independent before/after observation where available: open files,
+snapshots, hardlinks and concurrent writes can make it differ from `freed`.
 
 `acari guide` walks your home folder once (plus the temp dir when it shares
 the disk) and explains everything it finds, not only the caches acari can
@@ -222,34 +279,12 @@ acari --desktop
 ```
 
 The desktop UI can inspect a mounted volume or selected folder with a
-read-only treemap, and can scan/clean configured file targets. The built-in
-Docker System, Volumes, and Builder prune operations are available with an
-individual confirmation; builder cleanup invokes Docker directly without a
-shell wrapper. On macOS, the iOS Simulator reset target uses fixed `xcrun`
-arguments directly and supports a read-only dry-run preview.
-Cleanup previews report per-target scan progress and can be cancelled. A target
+read-only treemap, and can scan/clean configured file targets. Cleanup previews report per-target scan progress and can be cancelled. A target
 with an incomplete scan or unavailable command estimate cannot be selected;
 zero valid estimates are shown separately from failed estimates. After any real
 cleanup attempt, the preview expires and a new scan is required before another
 cleanup. Batch selections with overlapping paths are rejected. Symlink cleanup
 removes the link itself and never follows its destination.
-On Linux, the `Apt Autoremove` and `Journalctl Vacuum` targets can use the
-system authorization prompt only when the companion `acari-privileged-helper`
-is installed under `/usr/local/libexec/acari`, owned by root, and not writable
-by group/others. On macOS, `Time Machine Local Snapshots` uses the system
-administrator prompt through a fixed AppleScript operation; its helper must be
-installed at `/Library/PrivilegedHelperTools/com.acari.privileged-helper` and
-owned by root. Its cleanup preview is indicative, not a per-snapshot reclaim
-guarantee: it is bounded by the helper's 10 GB thinning request, while macOS
-does not provide a matching per-snapshot reclaim estimate through the current
-read-only query.
-The Linux `Journalctl Vacuum` preview is also an upper-bound indication: the
-usage query includes active and archived journals, while vacuuming can remove
-archived journal files only.
-The helper accepts only fixed operation IDs; unsupported commands and
-privileged targets remain unavailable in the desktop UI. Other macOS privileged
-operations are not yet supported there.
-
 Navigate the interface using your keyboard:
 
 * `<Space>`: Toggle selection of a junk category.

@@ -82,13 +82,23 @@ pub fn explore(
     for root in roots {
         match root.canonicalize() {
             Ok(root) => canonical.push(root),
-            Err(_) => data.errors = data.errors.saturating_add(1),
+            Err(err) => {
+                data.errors += 1;
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    data.denied_paths.insert(root.clone());
+                }
+            }
         }
     }
     canonical.sort_by_key(|r| r.components().count());
 
     for root in canonical {
-        if !root.is_dir() || data.roots.iter().any(|r| root.starts_with(r)) {
+        if !root.is_dir()
+            || data
+                .roots
+                .iter()
+                .any(|r| root.starts_with(r) && device_of(r) == device_of(&root))
+        {
             continue;
         }
         data.roots.push(root.clone());
@@ -118,8 +128,15 @@ pub fn explore(
         for entry in walker {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => {
+                Err(err) => {
                     data.errors = data.errors.saturating_add(1);
+                    if err
+                        .io_error()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                        && let Some(path) = err.path()
+                    {
+                        data.denied_paths.insert(path.to_owned());
+                    }
                     continue;
                 }
             };
@@ -128,6 +145,19 @@ pub fn explore(
             let path = entry.path();
 
             if file_type.is_dir() {
+                if let Some(err) = entry
+                    .read_children
+                    .as_ref()
+                    .and_then(|children| children.error())
+                {
+                    data.errors += 1;
+                    if err
+                        .io_error()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                    {
+                        data.denied_paths.insert(path.clone());
+                    }
+                }
                 if root_dev.is_some() && entry.read_children.is_none() && entry.depth > 0 {
                     // Different filesystem: skipped on purpose.
                     continue;
@@ -142,15 +172,29 @@ pub fn explore(
                         path: path.clone(),
                         kind,
                     });
+                } else if name == "DerivedData" && path.join("Build").is_dir() {
+                    data.build_dirs.push(BuildDir {
+                        path: path.clone(),
+                        kind: BuildKind::Swift,
+                    });
                 }
                 continue;
             }
             if !file_type.is_file() {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
-                data.errors = data.errors.saturating_add(1);
-                continue;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    data.errors = data.errors.saturating_add(1);
+                    if err
+                        .io_error()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                    {
+                        data.denied_paths.insert(path);
+                    }
+                    continue;
+                }
             };
             if entry.file_name == ".git"
                 && let Some(main_repo) = linked_worktree_repo(&path)
@@ -245,7 +289,7 @@ fn aggregate(
 /// `worktrees/` folder marks a linked worktree (submodules point into
 /// `modules/` instead). Returns `Some(main_repo)` for worktrees, where the
 /// inner option is the owning repository when it can be derived.
-fn linked_worktree_repo(dot_git: &Path) -> Option<Option<PathBuf>> {
+pub(crate) fn linked_worktree_repo(dot_git: &Path) -> Option<Option<PathBuf>> {
     let content = std::fs::read_to_string(dot_git).ok()?;
     let gitdir = content
         .lines()

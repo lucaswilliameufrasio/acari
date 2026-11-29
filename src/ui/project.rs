@@ -33,6 +33,7 @@ enum Focus {
 }
 
 pub struct ProjectTui {
+    config_file: std::path::PathBuf,
     cfg: TargetConfig,
     builtins: Vec<&'static str>,
     selected_pattern: usize,
@@ -48,7 +49,7 @@ pub struct ProjectTui {
 }
 
 impl ProjectTui {
-    fn new(cfg: TargetConfig, lang: Language) -> Self {
+    fn new(cfg: TargetConfig, lang: Language, config_file: std::path::PathBuf) -> Self {
         let builtins = builtin_patterns();
         let focus = if cfg.project_scan.roots.is_empty() {
             Focus::Roots
@@ -67,6 +68,7 @@ impl ProjectTui {
             String::new()
         };
         Self {
+            config_file,
             cfg,
             builtins,
             selected_pattern: 0,
@@ -136,7 +138,7 @@ impl ProjectTui {
                 } else {
                     match self.cfg.add_pattern(&val) {
                         Ok(true) => {
-                            let _ = target_config::save_config(&self.cfg);
+                            let _ = target_config::save_config_at(&self.cfg, &self.config_file);
                             self.status = msg::pattern_added(self.lang).replace("{pattern}", &val);
                         }
                         Ok(false) => {
@@ -151,7 +153,7 @@ impl ProjectTui {
             InputMode::AddRoot => {
                 let mut updated = self.cfg.clone();
                 match updated.add_project_root(&val) {
-                    Ok(true) => match target_config::save_config(&updated) {
+                    Ok(true) => match target_config::save_config_at(&updated, &self.config_file) {
                         Ok(()) => {
                             self.cfg = updated;
                             self.status = msg::root_added(self.lang).replace("{path}", &val);
@@ -175,7 +177,7 @@ impl ProjectTui {
             match key {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     self.cfg.project_scan.patterns.remove(idx);
-                    let _ = target_config::save_config(&self.cfg);
+                    let _ = target_config::save_config_at(&self.cfg, &self.config_file);
                     let label = format!("#{}", idx + 1);
                     self.status = msg::pattern_removed(self.lang).replace("{pattern}", &label);
                     let custom_start = self.builtins.len();
@@ -221,7 +223,7 @@ impl ProjectTui {
                     if idx < self.cfg.project_scan.roots.len() {
                         let mut updated = self.cfg.clone();
                         let removed = updated.project_scan.roots.remove(idx);
-                        match target_config::save_config(&updated) {
+                        match target_config::save_config_at(&updated, &self.config_file) {
                             Ok(()) => {
                                 self.cfg = updated;
                                 self.status =
@@ -258,7 +260,7 @@ impl ProjectTui {
                     self.status = msg::no_roots_configured(self.lang).to_string();
                 } else {
                     self.status = msg::starting_scan(self.lang).to_string();
-                    let _ = target_config::save_config(&self.cfg);
+                    let _ = target_config::save_config_at(&self.cfg, &self.config_file);
                     let _ = terminal_cleanup();
                     return UiAction::RunScan;
                 }
@@ -268,7 +270,7 @@ impl ProjectTui {
                     self.status = msg::no_roots_configured(self.lang).to_string();
                 } else {
                     self.status = msg::starting_dry_run(self.lang).to_string();
-                    let _ = target_config::save_config(&self.cfg);
+                    let _ = target_config::save_config_at(&self.cfg, &self.config_file);
                     let _ = terminal_cleanup();
                     return UiAction::RunDryRun;
                 }
@@ -515,7 +517,7 @@ pub fn run_project_tui(cfg: &TargetConfig, lang: Language) -> Result<()> {
 
     loop {
         let mut terminal = terminal_setup()?;
-        let mut tui = ProjectTui::new(current_cfg.clone(), lang);
+        let mut tui = ProjectTui::new(current_cfg.clone(), lang, target_config::config_path());
         let action = tui.run(&mut terminal);
         if matches!(action, UiAction::Quit) {
             terminal_cleanup()?;
@@ -575,19 +577,25 @@ mod tests {
 
     use super::ProjectTui;
 
-    fn make_tui() -> ProjectTui {
+    fn make_tui() -> (ProjectTui, tempfile::TempDir) {
         let mut cfg = TargetConfig::default();
         cfg.project_scan.patterns.push(".foo".into());
         cfg.project_scan.patterns.push(".bar".into());
         cfg.project_scan.patterns.push(".baz".into());
-        let mut tui = ProjectTui::new(cfg, Language::English);
+        let dir = tempfile::tempdir().unwrap();
+        let mut tui = ProjectTui::new(cfg, Language::English, dir.path().join("config.toml"));
         tui.focus = super::Focus::Patterns;
-        tui
+        (tui, dir)
     }
 
     #[test]
     fn empty_roots_focus_setup_and_p_opens_editable_root() {
-        let mut tui = ProjectTui::new(TargetConfig::default(), Language::English);
+        let dir = tempfile::tempdir().unwrap();
+        let mut tui = ProjectTui::new(
+            TargetConfig::default(),
+            Language::English,
+            dir.path().join("config.toml"),
+        );
         assert!(tui.focus == super::Focus::Roots);
         assert!(tui.status.contains("root"));
         tui.handle_key(KeyCode::Char('p'));
@@ -599,7 +607,12 @@ mod tests {
 
     #[test]
     fn invalid_root_keeps_configuration_and_reports_error() {
-        let mut tui = ProjectTui::new(TargetConfig::default(), Language::English);
+        let dir = tempfile::tempdir().unwrap();
+        let mut tui = ProjectTui::new(
+            TargetConfig::default(),
+            Language::English,
+            dir.path().join("config.toml"),
+        );
         tui.input_mode = super::InputMode::AddRoot;
         tui.input_buf = "/".into();
         tui.confirm_input();
@@ -638,7 +651,7 @@ mod tests {
 
     #[test]
     fn r_on_custom_pattern_sets_pending_removal() {
-        let mut tui = make_tui();
+        let (mut tui, _dir) = make_tui();
         tui.selected_pattern = tui.builtins.len(); // first custom pattern
         let _action = tui.handle_key(KeyCode::Char('r'));
         assert!(tui.pending_removal.is_some(), "should set pending_removal");
@@ -647,18 +660,19 @@ mod tests {
 
     #[test]
     fn y_confirms_and_removes_pattern() {
-        let mut tui = make_tui();
+        let (mut tui, _dir) = make_tui();
         tui.selected_pattern = tui.builtins.len(); // first custom pattern
         tui.handle_key(KeyCode::Char('r'));
         assert_eq!(tui.cfg.project_scan.patterns.len(), 3, "before confirm");
         tui.handle_key(KeyCode::Char('y'));
         assert_eq!(tui.cfg.project_scan.patterns.len(), 2, "one removed");
+        assert!(tui.config_file.is_file());
         assert!(tui.pending_removal.is_none(), "no longer pending");
     }
 
     #[test]
     fn n_cancels_pending_removal() {
-        let mut tui = make_tui();
+        let (mut tui, _dir) = make_tui();
         tui.selected_pattern = tui.builtins.len(); // first custom pattern
         tui.handle_key(KeyCode::Char('r'));
         assert!(tui.pending_removal.is_some());
@@ -669,7 +683,7 @@ mod tests {
 
     #[test]
     fn r_on_builtin_shows_error() {
-        let mut tui = make_tui();
+        let (mut tui, _dir) = make_tui();
         tui.selected_pattern = 0; // first built-in
         let _action = tui.handle_key(KeyCode::Char('r'));
         assert!(
@@ -684,7 +698,7 @@ mod tests {
 
     #[test]
     fn enter_confirms_pending_removal() {
-        let mut tui = make_tui();
+        let (mut tui, _dir) = make_tui();
         tui.selected_pattern = tui.builtins.len();
         tui.handle_key(KeyCode::Char('r'));
         assert!(tui.pending_removal.is_some());
@@ -694,7 +708,7 @@ mod tests {
 
     #[test]
     fn other_key_cancels_pending_removal() {
-        let mut tui = make_tui();
+        let (mut tui, _dir) = make_tui();
         tui.selected_pattern = tui.builtins.len();
         tui.handle_key(KeyCode::Char('r'));
         tui.handle_key(KeyCode::Char('x'));

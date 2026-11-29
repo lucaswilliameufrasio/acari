@@ -5,6 +5,9 @@ The current implementation does not require custom environment variables for cor
 | Variable | Description | Default |
 | :--- | :--- | :--- |
 | `RUST_LOG` | Controls log verbosity if logging is enabled by runtime instrumentation. | unset |
+| `ACARI_CONFIG_HOME` | Config parent; reads `acari/config.toml` beneath it. | `XDG_CONFIG_HOME`, then platform config directory |
+| `ACARI_DATA_HOME` | Directory containing `history.log`, `report.json` and `disk-samples.json`. | Platform data directory plus `acari` |
+| `ACARI_COMMAND_TIMEOUT_SECS` | Timeout for cleanup commands in seconds. | 1800 |
 
 ## Runtime Flags (Preferred Configuration Surface)
 

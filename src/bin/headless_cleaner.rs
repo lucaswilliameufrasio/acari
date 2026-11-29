@@ -13,6 +13,7 @@ use clap::Parser;
 async fn main() -> Result<()> {
     let lang = detect_language();
     let cli = Cli::parse();
+    acari::application::commands::require_unprivileged_user()?;
     enforce_headless_clean_safety_l10n(true, cli.clean, cli.dry_run, cli.yes, lang)?;
 
     let cfg = target_config::load_config();

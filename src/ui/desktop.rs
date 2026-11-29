@@ -108,7 +108,6 @@ struct DesktopApp {
     confirmation_snapshot: Option<(Vec<(CleanTarget, PathBuf)>, bool)>,
     cleanup_status: String,
     cleanup_errors: Vec<String>,
-    privileged_clean: bool,
     search: String,
     sort_largest_first: bool,
     cleanup_search: String,
@@ -150,7 +149,6 @@ impl Default for DesktopApp {
             confirmation_snapshot: None,
             cleanup_status: String::new(),
             cleanup_errors: Vec::new(),
-            privileged_clean: false,
             search: String::new(),
             sort_largest_first: true,
             cleanup_search: String::new(),
@@ -421,10 +419,14 @@ impl DesktopApp {
                         cancelled,
                         ..
                     } => {
-                        self.cleanup_status = if self.privileged_clean && errors == 0 {
-                            "Operação privilegiada concluída; espaço recuperado não medido.".into()
-                        } else if self.privileged_clean {
-                            "Operação privilegiada falhou; espaço recuperado não medido.".into()
+                        self.cleanup_status = if !self.dry_run
+                            && self.targets.iter().any(|(target, _, _, selected)| {
+                                *selected && !target.has_measured_cleanup()
+                            }) {
+                            format!(
+                                "Operação concluída; total recuperado não medido. Erros: {errors}{}.",
+                                if cancelled { " (cancelada)" } else { "" }
+                            )
                         } else {
                             format!(
                                 "{}{}; {} erros{}.",
@@ -439,21 +441,47 @@ impl DesktopApp {
                             )
                         };
                         if !self.dry_run {
+                            let estimate: u64 = self
+                                .targets
+                                .iter()
+                                .filter(|(_, _, _, selected)| *selected)
+                                .map(|(_, bytes, _, _)| *bytes)
+                                .sum();
+                            if estimate > 0 {
+                                self.cleanup_status.push_str(&format!(
+                                    " Estimativa inicial: {}.",
+                                    crate::domain::format_bytes(estimate)
+                                ));
+                            }
                             self.invalidate_target_scan();
                             self.cleanup_status
                                 .push_str(" Verifique os alvos novamente antes de outra limpeza.");
                         }
-                        self.privileged_clean = false;
                         self.clean_rx = None;
                         self.clean_cancel = None;
                         break;
                     }
                     AppEvent::TargetCleaned {
                         target_name,
-                        error_detail: Some(detail),
+                        error_detail,
+                        failed_paths,
+                        failed_bytes,
                         ..
                     } => {
-                        self.cleanup_errors.push(format!("{target_name}: {detail}"));
+                        if let Some(detail) = error_detail {
+                            self.cleanup_errors.push(format!("{target_name}: {detail}"));
+                        }
+                        if !failed_paths.is_empty() {
+                            self.cleanup_errors.push(format!(
+                                "{target_name}: {} bytes · {}",
+                                failed_bytes,
+                                failed_paths
+                                    .iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            ));
+                        }
                     }
                     _ => {}
                 }
@@ -466,7 +494,6 @@ impl DesktopApp {
         {
             self.clean_rx = None;
             self.clean_cancel = None;
-            self.privileged_clean = false;
             self.invalidate_target_scan();
             self.cleanup_status =
                 "A limpeza foi interrompida antes de concluir; verifique o estado dos alvos e execute uma nova verificação."
@@ -562,42 +589,19 @@ impl DesktopApp {
             return;
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let single_target = selected.len() == 1;
-        self.privileged_clean = !self.dry_run && single_target && selected[0].0.requires_sudo;
-        self.clean_cancel = None;
+        let cancel = cleaner::new_cancellation_token();
+        cleaner::start_background_clean_with_cancel(
+            tx.clone(),
+            selected,
+            if self.dry_run {
+                CleanMode::DryRun
+            } else {
+                CleanMode::Execute
+            },
+            cancel.clone(),
+        );
+        self.clean_cancel = Some(cancel);
         self.cleanup_errors.clear();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if !self.dry_run && single_target && selected[0].0.requires_sudo {
-            cleaner::start_background_privileged_clean(tx.clone(), selected[0].0.clone());
-        } else {
-            let cancel = cleaner::new_cancellation_token();
-            cleaner::start_background_clean_with_cancel(
-                tx.clone(),
-                selected,
-                if self.dry_run {
-                    CleanMode::DryRun
-                } else {
-                    CleanMode::Execute
-                },
-                cancel.clone(),
-            );
-            self.clean_cancel = Some(cancel);
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let cancel = cleaner::new_cancellation_token();
-            cleaner::start_background_clean_with_cancel(
-                tx.clone(),
-                selected,
-                if self.dry_run {
-                    CleanMode::DryRun
-                } else {
-                    CleanMode::Execute
-                },
-                cancel.clone(),
-            );
-            self.clean_cancel = Some(cancel);
-        }
         self.clean_rx = Some(rx);
         self.confirm_clean = false;
         self.confirmation_snapshot = None;
@@ -780,7 +784,6 @@ impl DesktopApp {
                         self.cleanup_status = "Cancelando verificação; uma consulta de sistema em andamento pode concluir antes da interrupção…".into();
                     }
                     if self.clean_rx.is_some()
-                        && !self.privileged_clean
                         && ui.button("Cancelar limpeza").clicked()
                         && let Some(cancel) = &self.clean_cancel
                     {
@@ -893,7 +896,7 @@ impl DesktopApp {
                             else if target.is_custom() { ui.colored_label(Color32::YELLOW, "Personalizado · individual"); }
                             else { ui.label("Padrão"); }
                             if scan_incomplete { ui.colored_label(Color32::LIGHT_RED, "Verificação incompleta · bloqueado"); }
-                            if target.requires_sudo { ui.small("Autorização do sistema"); }
+                            if target.requires_sudo { ui.small("Somente relatório (administrador)"); }
                         });
                         ui.end_row();
                     }
@@ -950,7 +953,7 @@ impl DesktopApp {
                                         )
                                     ));
                                 }
-                                ui.label(if target.requires_sudo { "Este alvo requer privilégio; a autorização será solicitada pelo sistema." } else if target.is_custom() { "Este caminho personalizado vem da sua configuração e pode conter dados únicos." } else { "Esta operação pode remover dados não regeneráveis." });
+                                ui.label(if target.requires_sudo { "Este alvo requer privilégio; somente relatório." } else if target.is_custom() { "Este caminho personalizado vem da sua configuração e pode conter dados únicos." } else { "Esta operação pode remover dados não regeneráveis." });
                             }
                              ui.label(if self.dry_run { "A simulação não remove arquivos. Revise os alvos e seus escopos." } else { "A limpeza é irreversível. Revise os alvos e seus escopos antes de confirmar." });
                             });
@@ -1031,8 +1034,7 @@ impl DesktopApp {
                     self.current.clear();
                 }
                 let mut node = root;
-                for depth in 0..self.current.len() {
-                    let index = self.current[depth];
+                for (depth, &index) in self.current.iter().enumerate() {
                     if let Some(child) = node.children.get(index) {
                         ui.label("›");
                         if ui.button(&child.name).clicked() {
@@ -1310,35 +1312,12 @@ fn desktop_cleanup_supported(target: &CleanTarget) -> bool {
     if target.origin != crate::domain::TargetOrigin::Builtin {
         return false;
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if target.requires_sudo {
-        return crate::infrastructure::privileged::operation_for_target(target)
-            .is_some_and(|_| crate::infrastructure::privileged::authorization_broker_available());
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    if target.requires_sudo {
-        return false;
-    }
-    if target.name == "iOS Simulators Reset" {
-        #[cfg(target_os = "macos")]
-        return target.command
-            == [
-                "sh",
-                "-c",
-                "xcrun simctl shutdown all 2>/dev/null; xcrun simctl erase all",
-            ];
-        #[cfg(not(target_os = "macos"))]
         return false;
     }
     matches!(
         (target.name.as_ref(), target.command),
         (
-            "Docker System Prune",
-            ["docker", "system", "prune", "-a", "--force"]
-        ) | (
-            "Docker Volumes Prune",
-            ["docker", "volume", "prune", "--all", "--force"]
-        ) | (
             "Docker Builder Prune",
             [
                 "sh",
@@ -2472,6 +2451,8 @@ mod tests {
     fn cleanup_completion_keeps_error_detail_and_partial_cancel_state() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(crate::domain::AppEvent::TargetCleaned {
+            failed_paths: vec![],
+            failed_bytes: 0,
             target_name: "Cache".into(),
             reclaimed_bytes: 12,
             removed_entries: 1,
@@ -2546,38 +2527,6 @@ mod tests {
     }
 
     #[test]
-    fn privileged_completion_never_reports_estimated_bytes_as_reclaimed() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tx.send(crate::domain::AppEvent::CleaningFinished {
-            cleaned_targets: 1,
-            reclaimed_bytes: 0,
-            errors: 0,
-            cancelled: false,
-        })
-        .unwrap();
-        let target = CleanTarget {
-            name: "Apt Autoremove".into(),
-            command: &["sudo", "apt", "autoremove", "-y"],
-            requires_sudo: true,
-            ..CleanTarget::default()
-        };
-        let mut app = super::DesktopApp {
-            clean_rx: Some(rx),
-            privileged_clean: true,
-            target_scan_done: true,
-            targets: vec![(target, 30_000_000, 3, true)],
-            ..super::DesktopApp::default()
-        };
-
-        app.poll_target_events(&eframe::egui::Context::default());
-
-        assert!(app.cleanup_status.contains("espaço recuperado não medido"));
-        assert!(!app.cleanup_status.contains("30"));
-        assert!(!app.target_scan_done);
-        assert!(!app.targets[0].3);
-    }
-
-    #[test]
     fn disconnected_cleanup_worker_releases_ui_and_reports_incomplete_result() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(tx);
@@ -2605,7 +2554,7 @@ mod tests {
             dangerous: true,
             ..CleanTarget::default()
         };
-        assert!(desktop_cleanup_supported(&docker));
+        assert!(!desktop_cleanup_supported(&docker));
 
         let shell = CleanTarget {
             name: "Docker Builder Prune".into(),
