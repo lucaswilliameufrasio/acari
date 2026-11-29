@@ -7388,7 +7388,7 @@ SOFTWARE.
 ## MIT License
 
 ### Used by:
-- [acari 0.12.0]( https://github.com/lucaswilliameufrasio/acari )
+- [acari 1.0.0]( https://github.com/lucaswilliameufrasio/acari )
 
 ````text
 MIT License
