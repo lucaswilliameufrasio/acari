@@ -2,7 +2,7 @@
 mod unix {
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -21,6 +21,12 @@ mod unix {
                 .unwrap()
                 .success()
         );
+        let error =
+            acari::infrastructure::state::try_read_json_at::<serde_json::Value>(&fifo).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        for index in 0..1024 {
+            fs::create_dir(temp.path().join(index.to_string())).unwrap();
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_acari"))
             .arg("mcp")
             .env("HOME", temp.path())
@@ -33,18 +39,6 @@ mod unix {
         let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         writeln!(input, r#"{{"id":1,"method":"tools/call","params":{{"name":"disk_guide","arguments":{{"refresh":true}}}}}}"#).unwrap();
-        let start = Instant::now();
-        let release = loop {
-            if let Ok(f) = fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo)
-            {
-                break f;
-            }
-            assert!(start.elapsed() < Duration::from_secs(5));
-            std::thread::yield_now();
-        };
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             for _ in 0..4 {
@@ -69,9 +63,12 @@ mod unix {
         }
         writeln!(input, r#"{{"method":"notifications/cancelled","params":{{"requestId":1,"reason":"client cancelled refresh"}}}}"#).unwrap();
         writeln!(input, r#"{{"id":4,"method":"ping"}}"#).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap()["id"], 4);
-        drop(release);
-        let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut replies = (0..2)
+            .map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect::<Vec<_>>();
+        replies.sort_by_key(|reply| reply["id"].as_u64());
+        assert_eq!(replies[1]["id"], 4);
+        let response = &replies[0];
         assert_eq!(response["id"], 1);
         assert_eq!(response["result"]["isError"], true);
         assert!(response.to_string().contains("scan cancelled"));

@@ -33,11 +33,26 @@ pub fn read_json_at<T: DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 pub fn try_read_json_at<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
-    let content = match std::fs::read(path) {
-        Ok(content) => content,
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a regular state file",
+        ));
+    }
+    let mut content = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut content)?;
     serde_json::from_slice(&content)
         .map(Some)
         .map_err(std::io::Error::other)
