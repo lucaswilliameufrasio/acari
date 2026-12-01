@@ -122,6 +122,7 @@ pub async fn run_headless_with_discovery_errors(
             AppEvent::TargetCleaned {
                 failed_paths,
                 failed_bytes,
+                failed_paths_total,
                 target_name,
                 reclaimed_bytes,
                 removed_entries,
@@ -134,10 +135,11 @@ pub async fn run_headless_with_discovery_errors(
                 if waiting_clean_finish && !json {
                     if !failed_paths.is_empty() {
                         println!(
-                            "{target_name}: {} bytes in {} affected paths (unreadable sizes unknown)",
-                            failed_bytes,
-                            failed_paths.len()
+                            "{target_name}: {failed_bytes} bytes in {failed_paths_total} affected paths (unreadable sizes unknown)"
                         );
+                        if failed_paths_total > failed_paths.len() as u64 {
+                            println!("  Showing the first {} paths:", failed_paths.len());
+                        }
                         for path in &failed_paths {
                             println!("  {}", path.display());
                         }
@@ -174,7 +176,9 @@ pub async fn run_headless_with_discovery_errors(
                     }
                     cleanup_results.push(serde_json::json!({"target":target_name,"estimated_bytes":estimated,
                         "freed": if clean_mode==CleanMode::DryRun {Some(0)} else { target.has_measured_cleanup().then_some(reclaimed_bytes) },
-                        "removed_entries":removed_entries,"errors":errors,"failed_bytes":failed_bytes,"failed_paths":failed_paths}));
+                        "removed_entries":removed_entries,"errors":errors,"failed_bytes":failed_bytes,"failed_paths":failed_paths,
+                        "failed_paths_total": failed_paths_total,
+                        "failed_paths_truncated": failed_paths_total > failed_paths.len() as u64}));
                 }
             }
             AppEvent::CleaningProgress {

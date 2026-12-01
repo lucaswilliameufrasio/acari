@@ -49,9 +49,13 @@ System cleanup requiring administrator privileges is report-only; Acarí does no
 ### Headless cleanup and space checks
 
 `acari clean --targets "Go Build Cache" "NPM Cache" --json` previews the
-targets in order. Add `--apply` for actual cleanup. `ensure` measures free
-space on the invoking user's home volume after each target and stops when
-the goal is met. Example for a pre-build or pre-deploy hook:
+targets in order. Add `--apply` for actual cleanup. Per target, `failed_paths`
+lists the first 20 affected paths in traversal order. Use `failed_paths_total`
+for the full count; `failed_paths_truncated` indicates whether paths were
+omitted. `failed_bytes` includes all measurable affected bytes.
+
+`ensure` measures free space on the invoking user's home volume after each
+target and stops when the goal is met. Example for a pre-build or pre-deploy hook:
 
 ```sh
 acari ensure --free 20GiB --profile dev-workstation --apply \
@@ -267,7 +271,7 @@ registers it for you; manually it is just `acari mcp` as a stdio server.
 | `disk_guide` | the guide report (saved when recent; `refresh` rescans) |
 | `largest_paths` | du-style drill-down into a folder |
 | `list_targets` / `scan_targets` | acari's cleanup targets and their sizes |
-| `clean_targets` | clean targets: **dry run by default**, dangerous targets need `allow_dangerous`, sudo targets are refused |
+| `clean_targets` | clean targets: **dry run by default**, dangerous targets need `allow_dangerous`, sudo targets are refused. `failed_paths` lists at most 20 paths per target, including in `likely_not_removable` previews; use `failed_paths_total` for the full count. |
 | `delete_build_dir` | delete one build folder (e.g. `target/` next to `Cargo.toml`) inside home: **dry run by default** |
 | `cleanup_history` | recent cleanups |
 

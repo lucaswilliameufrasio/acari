@@ -230,7 +230,10 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
         };
         let path = target.resolved_path();
         if !path.try_exists()? {
-            results.push(json!({"target":target.name,"estimated_bytes":0,"freed":0,"failed_paths":[],"failed_bytes":0,"error":null}));
+            results.push(json!({
+                "target": target.name, "estimated_bytes": 0, "freed": 0, "error": null,
+                "failed_paths": [], "failed_bytes": 0, "failed_paths_total": 0, "failed_paths_truncated": false,
+            }));
             continue;
         }
         ensure!(
@@ -272,7 +275,12 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
         if issue.is_some() {
             code = 1;
         }
-        results.push(json!({"target":target.name,"estimated_bytes":scan.bytes,"freed":freed,"failed_paths":failures.failed_paths,"failed_bytes":failures.failed_bytes,"error":issue}));
+        results.push(json!({
+            "target": target.name, "estimated_bytes": scan.bytes, "freed": freed, "error": issue,
+            "failed_paths": failures.failed_paths(), "failed_bytes": failures.failed_bytes,
+            "failed_paths_total": failures.failed_paths_total(),
+            "failed_paths_truncated": failures.failed_paths_truncated(),
+        }));
     }
     drop(held);
     let missing = goal.unwrap_or(0).saturating_sub(after);

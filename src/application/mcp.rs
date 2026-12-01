@@ -464,8 +464,10 @@ impl Server {
                 "bytes": if dry_run { Some(s.bytes) } else { s.target.has_measured_cleanup().then_some(r.reclaimed_bytes) },
                 "errors": r.errors,
                 "freed": if dry_run { Some(0) } else { s.target.has_measured_cleanup().then_some(r.reclaimed_bytes) },
-                "failed_paths": failures.failed_paths,
+                "failed_paths": failures.failed_paths(),
                 "failed_bytes": failures.failed_bytes,
+                "failed_paths_total": failures.failed_paths_total(),
+                "failed_paths_truncated": failures.failed_paths_truncated(),
                 "error_detail": r.error_detail,
             }));
         }
@@ -748,8 +750,10 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         "freed": if dry_run {0} else {r.reclaimed_bytes},
         "errors": r.errors,
         "error_detail": r.error_detail,
-        "failed_paths": failures.failed_paths,
+        "failed_paths": failures.failed_paths(),
         "failed_bytes": failures.failed_bytes,
+        "failed_paths_total": failures.failed_paths_total(),
+        "failed_paths_truncated": failures.failed_paths_truncated(),
     }))
 }
 
@@ -990,5 +994,9 @@ mod tests {
         assert_eq!(dry["dry_run"], true);
         assert!(target.exists());
         assert!(dry["bytes"].as_u64().unwrap() >= 10_000);
+        assert_eq!(dry["failed_paths"], json!([]));
+        assert_eq!(dry["failed_bytes"], 0);
+        assert_eq!(dry["failed_paths_total"], 0);
+        assert_eq!(dry["failed_paths_truncated"], false);
     }
 }

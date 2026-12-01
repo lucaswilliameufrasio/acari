@@ -79,8 +79,9 @@ pub fn start_background_clean_with_cancel(
             errors = errors.saturating_add(result.errors);
 
             let _ = tx.send(AppEvent::TargetCleaned {
-                failed_paths: failures.failed_paths,
                 failed_bytes: failures.failed_bytes,
+                failed_paths_total: failures.failed_paths_total(),
+                failed_paths: failures.into_failed_paths(),
                 target_name: result.target.name.to_string(),
                 reclaimed_bytes: result.reclaimed_bytes,
                 removed_entries: result.removed_entries,

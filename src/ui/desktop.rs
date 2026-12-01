@@ -466,15 +466,20 @@ impl DesktopApp {
                         error_detail,
                         failed_paths,
                         failed_bytes,
+                        failed_paths_total,
                         ..
                     } => {
                         if let Some(detail) = error_detail {
                             self.cleanup_errors.push(format!("{target_name}: {detail}"));
                         }
                         if !failed_paths.is_empty() {
+                            let sample = if failed_paths_total > failed_paths.len() as u64 {
+                                format!(" ({} / {failed_paths_total})", failed_paths.len())
+                            } else {
+                                String::new()
+                            };
                             self.cleanup_errors.push(format!(
-                                "{target_name}: {} bytes · {}",
-                                failed_bytes,
+                                "{target_name}: {failed_bytes} bytes{sample} · {}",
                                 failed_paths
                                     .iter()
                                     .map(|p| p.display().to_string())
@@ -2453,6 +2458,7 @@ mod tests {
         tx.send(crate::domain::AppEvent::TargetCleaned {
             failed_paths: vec![],
             failed_bytes: 0,
+            failed_paths_total: 0,
             target_name: "Cache".into(),
             reclaimed_bytes: 12,
             removed_entries: 1,
