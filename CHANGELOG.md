@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.1] - 2026-12-02
+
+### Bug Fixes
+
+- Cap cleanup failure paths in CLI and MCP
+
 ## [1.0.0] - 2026-11-29
 
 ### Breaking Changes
