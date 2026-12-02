@@ -3,20 +3,66 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
+use serde::ser::SerializeStruct;
+
 use crate::application::cleaner::CleanMode;
 use crate::domain::{CleanResult, CleanTarget};
 use crate::infrastructure::exec;
 
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DOCKER_VOLUME_PRUNE_TARGET: &str = "Docker Volumes Prune";
+const FAILED_PATHS_LIMIT: usize = 20;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FailureDetails {
+    failed_paths: Vec<PathBuf>,
+    pub failed_bytes: u64,
+    failed_count: u64,
+}
+
+impl FailureDetails {
+    fn record(&mut self, path: &Path, bytes: u64) {
+        self.failed_count = self.failed_count.saturating_add(1);
+        self.failed_bytes = self.failed_bytes.saturating_add(bytes);
+        if self.failed_paths.len() < FAILED_PATHS_LIMIT {
+            self.failed_paths.push(path.to_owned());
+        }
+    }
+
+    pub fn failed_paths(&self) -> &[PathBuf] {
+        &self.failed_paths
+    }
+
+    pub fn into_failed_paths(self) -> Vec<PathBuf> {
+        self.failed_paths
+    }
+
+    pub fn failed_paths_total(&self) -> u64 {
+        self.failed_count
+    }
+
+    pub fn failed_paths_truncated(&self) -> bool {
+        self.failed_count > self.failed_paths.len() as u64
+    }
+}
+
+impl serde::Serialize for FailureDetails {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_struct("FailureDetails", 4)?;
+        fields.serialize_field("failed_paths", &self.failed_paths)?;
+        fields.serialize_field("failed_bytes", &self.failed_bytes)?;
+        fields.serialize_field("failed_paths_total", &self.failed_paths_total())?;
+        fields.serialize_field("failed_paths_truncated", &self.failed_paths_truncated())?;
+        fields.end()
+    }
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct RemovalOutcome {
     reclaimed_bytes: u64,
     removed_entries: u64,
     complete: bool,
-    failed_paths: Vec<PathBuf>,
-    failed_bytes: u64,
+    failures: FailureDetails,
 }
 
 impl RemovalOutcome {
@@ -38,8 +84,13 @@ impl RemovalOutcome {
 
     fn record_failure(&mut self, path: &Path, bytes: u64) {
         self.complete = false;
-        self.failed_paths.push(path.to_owned());
-        self.failed_bytes = self.failed_bytes.saturating_add(bytes);
+        self.failures.record(path, bytes);
+    }
+
+    fn errors(&self) -> u64 {
+        self.failures
+            .failed_paths_total()
+            .max(u64::from(!self.complete))
     }
 }
 
@@ -293,12 +344,6 @@ pub fn clean_target_with_progress(
     )
 }
 
-#[derive(Debug, Default, serde::Serialize)]
-pub struct FailureDetails {
-    pub failed_paths: Vec<PathBuf>,
-    pub failed_bytes: u64,
-}
-
 fn remaining_cache(path: &Path) -> std::io::Result<(u64, u64)> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
@@ -368,7 +413,7 @@ pub fn removal_warnings(target: &CleanTarget) -> FailureDetails {
             Ok(e) => e,
             Err(e) => {
                 if let Some(p) = e.path() {
-                    details.failed_paths.push(p.to_owned());
+                    details.record(p, 0);
                 }
                 continue;
             }
@@ -379,16 +424,13 @@ pub fn removal_warnings(target: &CleanTarget) -> FailureDetails {
             .and_then(|c| c.error())
             .is_some()
         {
-            details.failed_paths.push(entry.path());
+            details.record(&entry.path(), 0);
         } else if entry.file_type().is_file()
             && let Some(parent) = entry.path().parent()
             && (open_files.contains(&entry.path())
                 || parent.metadata().is_ok_and(|m| m.permissions().readonly()))
         {
-            details.failed_paths.push(entry.path());
-            details.failed_bytes = details
-                .failed_bytes
-                .saturating_add(entry.metadata().map_or(0, |m| m.len()));
+            details.record(&entry.path(), entry.metadata().map_or(0, |m| m.len()));
         }
     }
     details
@@ -439,7 +481,7 @@ pub fn clean_target_detailed(
     // Missing targets are not an error: report zero work done.
     if let Err(error) = fs::symlink_metadata(&raw_path) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            failures.failed_paths.push(raw_path);
+            failures.record(&raw_path, 0);
             return command_error(target, error.to_string());
         }
         return CleanResult {
@@ -488,8 +530,7 @@ pub fn clean_target_detailed(
 
     #[cfg(unix)]
     if !target_is_symlink && let Err(error) = crate::application::maintenance::idle(&path) {
-        failures.failed_paths.push(path);
-        failures.failed_bytes = estimated_bytes;
+        failures.record(&path, estimated_bytes);
         return command_error(target, error.to_string());
     }
     let go_cache = !target_is_symlink
@@ -531,8 +572,7 @@ pub fn clean_target_detailed(
             }
         };
         if error_detail.is_some() {
-            failures.failed_paths.push(path);
-            failures.failed_bytes = after.0;
+            failures.record(&path, after.0);
         }
         return CleanResult {
             target: target.clone(),
@@ -572,56 +612,43 @@ pub fn clean_target_detailed(
             }
         }
     }
-    if target.delete_entire {
-        if target_is_symlink {
-            return CleanResult {
-                target: target.clone(),
-                reclaimed_bytes: 0,
-                removed_entries: 0,
-                errors: 1,
-                error_detail: Some("refusing to remove an entire symlink target".into()),
-            };
-        }
-        let outcome = force_remove_with_progress(&path, progress, cancel);
-        failures.failed_paths = outcome.failed_paths;
-        failures.failed_bytes = outcome.failed_bytes;
+    if target.delete_entire && target_is_symlink {
         return CleanResult {
             target: target.clone(),
-            reclaimed_bytes: outcome.reclaimed_bytes,
-            removed_entries: outcome.removed_entries,
-            errors: u64::from(!outcome.complete),
-            error_detail: (!outcome.complete)
-                .then(|| "one or more filesystem entries could not be removed".into()),
+            reclaimed_bytes: 0,
+            removed_entries: 0,
+            errors: 1,
+            error_detail: Some("refusing to remove an entire symlink target".into()),
         };
     }
 
-    let mut removed_entries = 0_u64;
-    let mut errors = 0_u64;
-    let mut reclaimed_bytes = 0_u64;
-
-    if target_is_symlink || path.is_file() {
-        let outcome = force_remove_with_progress(&path, progress, cancel);
-        if !outcome.complete {
-            failures.failed_bytes =
+    let outcome = if target.delete_entire {
+        force_remove_with_progress(&path, progress, cancel)
+    } else if target_is_symlink || path.is_file() {
+        let mut outcome = force_remove_with_progress(&path, progress, cancel);
+        if !outcome.complete && outcome.failures.failed_paths_total() == 0 {
+            let bytes =
                 fs::symlink_metadata(&path).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
-            failures.failed_paths.push(path.clone());
+            outcome.record_failure(&path, bytes);
         }
-        reclaimed_bytes = outcome.reclaimed_bytes;
-        removed_entries = outcome.removed_entries;
-        errors = u64::from(!outcome.complete);
+        outcome
     } else if path.is_dir() {
-        let outcome = force_remove_contents_with_progress(&path, progress, cancel);
-        failures.failed_paths = outcome.failed_paths;
-        failures.failed_bytes = outcome.failed_bytes;
-        reclaimed_bytes = outcome.reclaimed_bytes;
-        removed_entries = outcome.removed_entries;
-        errors = (failures.failed_paths.len() as u64).max(u64::from(!outcome.complete));
-    }
+        force_remove_contents_with_progress(&path, progress, cancel)
+    } else {
+        RemovalOutcome::complete(0, 0)
+    };
 
+    let errors = if target.delete_entire {
+        // Whole-target removal reports one error for an unsuccessful target.
+        u64::from(outcome.errors() > 0)
+    } else {
+        outcome.errors()
+    };
+    *failures = outcome.failures;
     CleanResult {
         target: target.clone(),
-        reclaimed_bytes,
-        removed_entries,
+        reclaimed_bytes: outcome.reclaimed_bytes,
+        removed_entries: outcome.removed_entries,
         errors,
         error_detail: (errors > 0)
             .then(|| "one or more filesystem entries could not be removed".into()),
@@ -1157,6 +1184,7 @@ fn clean_command_target(
 mod tests {
     use std::borrow::Cow;
     use std::fs;
+    use std::path::PathBuf;
 
     use crate::domain::{CleanTarget, TargetOrigin};
 
@@ -1168,7 +1196,47 @@ mod tests {
         clean_target, clean_target_with_progress, cleanup_target_identities_agree,
         cleanup_target_identity_matches,
     };
+    use super::{FAILED_PATHS_LIMIT, RemovalOutcome};
     use crate::application::cleaner::CleanMode;
+
+    #[test]
+    fn failure_sample_is_capped_without_losing_totals() {
+        let count = FAILED_PATHS_LIMIT + 1;
+        let paths: Vec<_> = (0..count)
+            .map(|index| PathBuf::from(format!("failure-{index}")))
+            .collect();
+        let mut outcome = RemovalOutcome::complete(0, 0);
+        for (index, path) in paths.iter().enumerate() {
+            outcome.record_failure(path, (index + 1) as u64);
+        }
+
+        let failures = &outcome.failures;
+        let expected_bytes: u64 = (1..=count as u64).sum();
+        assert_eq!(failures.failed_paths().len(), FAILED_PATHS_LIMIT);
+        assert_eq!(failures.failed_paths(), &paths[..FAILED_PATHS_LIMIT]);
+        assert_eq!(failures.failed_bytes, expected_bytes);
+        assert_eq!(outcome.errors(), count as u64);
+        let json = serde_json::to_value(failures).unwrap();
+        assert_eq!(json["failed_paths_total"], count);
+        assert_eq!(json["failed_paths_truncated"], true);
+        assert_eq!(json["failed_bytes"], expected_bytes);
+    }
+
+    #[test]
+    fn failure_sample_includes_every_path_below_limit() {
+        let paths = ["first", "second", "third"].map(PathBuf::from);
+        let mut outcome = RemovalOutcome::complete(0, 0);
+        for path in &paths {
+            outcome.record_failure(path, 3);
+        }
+
+        assert_eq!(outcome.failures.failed_paths(), &paths);
+        assert_eq!(outcome.errors(), 3);
+        let json = serde_json::to_value(&outcome.failures).unwrap();
+        assert_eq!(json["failed_paths_total"], 3);
+        assert_eq!(json["failed_paths_truncated"], false);
+        assert_eq!(json["failed_bytes"], 9);
+    }
 
     #[cfg(unix)]
     fn command_with_stderr_failure() -> &'static [&'static str] {

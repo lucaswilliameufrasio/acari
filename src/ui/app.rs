@@ -543,6 +543,7 @@ fn handle_event(
         AppEvent::TargetCleaned {
             failed_paths,
             failed_bytes,
+            failed_paths_total,
             target_name,
             reclaimed_bytes,
             removed_entries,
@@ -561,9 +562,13 @@ fn handle_event(
                 error_popups.push_back(detail);
             }
             if !failed_paths.is_empty() {
+                let sample = if failed_paths_total > failed_paths.len() as u64 {
+                    format!(" ({} / {failed_paths_total})", failed_paths.len())
+                } else {
+                    String::new()
+                };
                 error_popups.push_back(format!(
-                    "{} bytes · {}",
-                    failed_bytes,
+                    "{failed_bytes} bytes{sample} · {}",
                     failed_paths
                         .iter()
                         .map(|p| p.display().to_string())
@@ -1236,6 +1241,7 @@ mod tests {
                 target_name: String::from("A"),
                 failed_paths: vec![],
                 failed_bytes: 0,
+                failed_paths_total: 0,
                 reclaimed_bytes: 0,
                 removed_entries: 0,
                 errors: 1,
@@ -1263,6 +1269,7 @@ mod tests {
                 target_name: String::from("A"),
                 failed_paths: vec![],
                 failed_bytes: 0,
+                failed_paths_total: 0,
                 reclaimed_bytes: 10,
                 removed_entries: 1,
                 errors: 0,

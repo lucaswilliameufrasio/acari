@@ -314,6 +314,61 @@ esac
         go_cache_fixture(true);
     }
 
+    #[test]
+    fn mcp_clean_targets_keeps_large_preview_on_one_small_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cache = temp.path().join("go/pkg/mod");
+        // Long paths make the uncapped preview exceed the size budget.
+        for _ in 0..4 {
+            cache.push("a".repeat(150));
+        }
+        fs::create_dir_all(&cache).unwrap();
+        for index in 0..1_000 {
+            fs::write(cache.join(format!("entry-{index}")), b"abc").unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_acari"))
+            .arg("mcp")
+            .env("HOME", temp.path())
+            .env("ACARI_CONFIG_HOME", temp.path())
+            .env("ACARI_DATA_HOME", temp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "clean_targets", "arguments": {
+                    "targets": ["Go Module Cache"], "dry_run": true
+                }}
+            })
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(output.status.success());
+        assert!(
+            output.stdout.len() < 1024 * 1024,
+            "MCP response was {} bytes",
+            output.stdout.len()
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1);
+        let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let result = &response["result"]["structuredContent"]["results"][0];
+        let warnings = &result["likely_not_removable"];
+        assert_eq!(warnings["failed_paths"].as_array().unwrap().len(), 20);
+        assert_eq!(warnings["failed_paths_total"], 1_000);
+        assert_eq!(warnings["failed_paths_truncated"], true);
+        assert_eq!(warnings["failed_bytes"], 3_000);
+        assert_eq!(result["errors"], 0);
+        assert_eq!(result["failed_paths_total"], 0);
+        assert_eq!(result["failed_paths_truncated"], false);
+    }
+
     fn go_cache_fixture(without_go: bool) {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("go/pkg/mod/example.test/module@v1");
@@ -464,7 +519,10 @@ esac
             &mut failures,
         );
         assert_eq!(result.reclaimed_bytes, 5);
-        assert_eq!(failures.failed_paths, vec![fifo.canonicalize().unwrap()]);
+        assert_eq!(result.errors, 1);
+        assert_eq!(failures.failed_paths(), &[fifo.canonicalize().unwrap()]);
+        assert_eq!(failures.failed_paths_total(), 1);
+        assert!(!failures.failed_paths_truncated());
         assert!(!root.join("data").exists());
     }
 }
