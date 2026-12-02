@@ -2,20 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.1] - 2026-12-02
+
+### Bug Fixes
+
+- Cap cleanup failure paths in CLI and MCP
 ## [1.0.0] - 2026-11-29
 
 ### Breaking Changes
 
-- Acarí now runs as the owning user. The privileged helper was removed.
-  Handle operations marked `requires_admin` separately.
-- The bulk Docker image and volume prune targets and the global simulator
-  reset were removed. Update scripts to use `acari maintain` for targeted
-  cleanup; review its dry-run before applying changes. Volumes are never pruned.
+- [**breaking**] Add unprivileged disk cleanup and space checks
 
 ### Bug Fixes
 
 - Bound disk scans and skip cloud provider directories
+- Skip stale reports on refresh and document cleanup migration
 
+### Chores
+
+- Prepare for v1.0.0
+- Preserve validated dependency versions
+
+### Documentation
+
+- Regenerate license inventory for v1.0.0
 ## [0.12.0] - 2026-11-09
 
 ### Bug Fixes
