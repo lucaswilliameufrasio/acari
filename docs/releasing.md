@@ -143,7 +143,7 @@ curl -fsSL https://github.com/lucaswilliameufrasio/acari/releases/download/v0.2.
 CI and release build `cargo-dist` and `cargo-about` from versioned crates.io
 archives. `scripts/build-release-tool.py` verifies the archive SHA-256, replaces
 its bundled lockfile with the corresponding checked-in `tools/locks/` file,
-and builds with `cargo install --locked`. Rust 1.99.1 is pinned in the jobs.
+and builds with `cargo install --locked`. Rust 1.100.1 is pinned in the jobs.
 This fixes the dependency graph, not the compiler or final binary byte-for-byte.
 
 Before updating either tool, verify the new archive checksum against crates.io,

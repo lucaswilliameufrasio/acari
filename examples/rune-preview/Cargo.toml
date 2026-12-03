@@ -9,11 +9,11 @@ publish = false
 
 [dependencies]
 acari = { path = "../.." }
-rfd = "0.17"
+rfd = "0.18.0"
 rune = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
 
 [dev-dependencies]
-tempfile = "3.27"
+tempfile = "3.27.0"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
