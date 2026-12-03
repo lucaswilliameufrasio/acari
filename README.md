@@ -207,6 +207,23 @@ the size of an inaccessible directory is unknown. `volume_free_change_bytes`
 is an independent before/after observation where available: open files,
 snapshots, hardlinks and concurrent writes can make it differ from `freed`.
 
+`delete_build_dir` reports three different sizes; only the last one is space
+returned to the volume:
+
+| Field | Mode | Meaning |
+|---|---|---|
+| `allocated_bytes` | both | Space the folder's files occupy on disk before deletion (allocated blocks, hard links once). Not a promise: compression, deduplication, reflinks, snapshots and open files can make the gain smaller. |
+| `removed_logical_bytes` | execution (`null` in dry run) | Sum of the removed files' lengths. On compressed or deduplicated filesystems it can be far larger than the space recovered. |
+| `volume_free_change_bytes` | execution (`null` in dry run) | Free space of the volume holding the folder after minus before. Net of any concurrent disk activity (can be negative), and `null` (never `0`) when it could not be measured. |
+| `volume_settled` | execution (`null` in dry run) | On Linux, pending writes of that filesystem are committed (`syncfs`, at most 30 s) before the second reading, so Btrfs shows the space it releases at its next commit. `false`: the commit timed out and the change can be understated. `null`: not applicable on this platform. The commit only writes data the kernel would flush within seconds anyway. |
+
+Migration from v1.0.1: `bytes` and `freed` are kept as deprecated aliases of
+`allocated_bytes` and `removed_logical_bytes` (`freed` stays `0` in a dry run)
+and will be removed in the next major version. History `path-cleanup` entries
+now write `removed_logical_bytes` and `volume_free_change_bytes`; older
+entries with `bytes` are still read. The MCP `Clean completed (mcp)` history
+line writes `removed_logical_bytes=` instead of `reclaimed=`.
+
 `acari guide` walks your home folder once (plus the temp dir when it shares
 the disk) and explains everything it finds, not only the caches acari can
 clean: game libraries, videos, downloads, Docker data, VMs and emulators,

@@ -172,7 +172,7 @@ pub async fn run_headless_with_discovery_errors(
                 }
                 if let Some((target, estimated, _)) = completed.get(&target_name) {
                     if clean_mode == CleanMode::Execute && !target.is_command() {
-                        history::record_path_cleanup(target.resolved_path(), reclaimed_bytes);
+                        history::record_path_cleanup(target.resolved_path(), reclaimed_bytes, None);
                     }
                     cleanup_results.push(serde_json::json!({"target":target_name,"estimated_bytes":estimated,
                         "freed": if clean_mode==CleanMode::DryRun {Some(0)} else { target.has_measured_cleanup().then_some(reclaimed_bytes) },

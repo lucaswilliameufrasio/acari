@@ -261,7 +261,7 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
                     &mut failures,
                 );
                 freed = result.reclaimed_bytes;
-                history::record_path_cleanup(path, freed);
+                history::record_path_cleanup(path, freed, None);
                 if result.errors != 0 {
                     issue = Some(
                         result

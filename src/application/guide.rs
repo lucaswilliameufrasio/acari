@@ -320,7 +320,13 @@ fn explain_recurring(
         let parsed = if let Some(json) = entry.strip_prefix("path-cleanup ") {
             serde_json::from_str::<crate::infrastructure::history::PathCleanup>(json)
                 .ok()
-                .map(|e| (group(&e.path, e.repository.as_deref()), e.bytes, e.at))
+                .map(|e| {
+                    (
+                        group(&e.path, e.repository.as_deref()),
+                        e.removed_logical_bytes,
+                        e.at,
+                    )
+                })
         } else {
             let Some((stamp, rest)) = entry.split_once(" | Build folder deleted (mcp) | path=")
             else {
@@ -401,7 +407,7 @@ fn explain_recurring(
         f.label = "Repeated cleanup".into();
         f.action = Action::Review;
         f.hint = format!(
-            "{} across {count} cleanups in {} day(s); builds or installs likely recreated this output. {prevention}",
+            "{} of files removed (logical size) across {count} cleanups in {} day(s); builds or installs likely recreated this output. {prevention}",
             format_bytes(total),
             (last - first).div_ceil(86400).max(1)
         );
