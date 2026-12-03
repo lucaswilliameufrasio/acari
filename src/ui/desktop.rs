@@ -118,11 +118,25 @@ struct DesktopApp {
 
 impl Default for DesktopApp {
     fn default() -> Self {
+        Self::new(
+            target_config::load_config(),
+            dirs::home_dir().unwrap_or_default().display().to_string(),
+            disk_scan::mounted_roots(),
+        )
+    }
+}
+
+impl DesktopApp {
+    fn new(
+        project_config: target_config::TargetConfig,
+        path: String,
+        mounts: Vec<PathBuf>,
+    ) -> Self {
         Self {
-            project_config: target_config::load_config(),
+            project_config,
             project_root_input: String::new(),
             project_root_status: String::new(),
-            path: dirs::home_dir().unwrap_or_default().display().to_string(),
+            path,
             tree: None,
             current: Vec::new(),
             selected: None,
@@ -133,7 +147,7 @@ impl Default for DesktopApp {
             },
             error: None,
             cancel: None,
-            mounts: disk_scan::mounted_roots(),
+            mounts,
             page: Page::Disk,
             targets: Vec::new(),
             incomplete_scan_targets: HashSet::new(),
@@ -157,9 +171,7 @@ impl Default for DesktopApp {
             chart_style: ChartStyle::default(),
         }
     }
-}
 
-impl DesktopApp {
     fn draw_project_roots(&mut self, ui: &mut egui::Ui) {
         ui.heading("Raízes de projetos");
         ui.label("Escolha onde ficam seus projetos. Sem raízes, os artefatos de projetos não entram no relatório. Nada é adicionado automaticamente.");
@@ -732,7 +744,9 @@ impl DesktopApp {
                                     self.path = mount.display().to_string();
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .accessible_name("Volumes montados");
                     if ui
                         .add_enabled(self.rx.is_none(), egui::Button::new("Analisar"))
                         .clicked()
@@ -824,8 +838,8 @@ impl DesktopApp {
                     );
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.cleanup_search).desired_width(260.0).hint_text("Filtrar alvos por nome ou caminho…"));
-                    if ui.button(if self.cleanup_sort_by_size { "Tamanho ↓" } else { "Nome A–Z" }).clicked() { self.cleanup_sort_by_size = !self.cleanup_sort_by_size; }
+                    ui.add(egui::TextEdit::singleline(&mut self.cleanup_search).desired_width(260.0).hint_text("Filtrar por nome ou caminho"));
+                    if ui.button(if self.cleanup_sort_by_size { "Maior primeiro" } else { "Nome A–Z" }).clicked() { self.cleanup_sort_by_size = !self.cleanup_sort_by_size; }
                     if ui.add_enabled(self.target_scan_done && !self.target_scan_busy, egui::Button::new("Selecionar visíveis")).clicked() {
                         for target in self.targets.iter_mut().filter(|row| cleanup_matches(row, &self.cleanup_search)) {
                             if desktop_cleanup_supported(&target.0)
@@ -860,17 +874,16 @@ impl DesktopApp {
                         let scan_incomplete = scan_target_is_incomplete(target, &self.incomplete_scan_targets);
                         ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.add_enabled_ui(
+                            let selection = ui.add_enabled_ui(
                                 cleanup_target_selectable(
                                     target,
                                     self.target_scan_done,
                                     self.target_scan_busy,
                                     scan_incomplete,
                                 ),
-                                |ui| {
-                                ui.checkbox(selected, "");
-                            });
-                            ui.strong(target.name.as_ref());
+                                |ui| ui.checkbox(selected, ""),
+                            ).inner;
+                            selection.labelled_by(ui.strong(target.name.as_ref()).id);
                         });
                         ui.label(target.description.as_ref());
                         ui.small(target.path.as_ref()).on_hover_text(target.resolved_path().display().to_string());
@@ -1073,7 +1086,9 @@ impl DesktopApp {
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.sort_largest_first, true, "Maior primeiro");
                         ui.selectable_value(&mut self.sort_largest_first, false, "Nome A–Z");
-                    });
+                    })
+                    .response
+                    .accessible_name("Ordenação dos itens");
                 ui.checkbox(&mut self.allocated_size, "Tamanho alocado");
                 if ui.add_enabled(!self.current.is_empty(), egui::Button::new("Voltar um nível")).clicked() { self.current.pop(); }
             });
@@ -1407,28 +1422,33 @@ fn draw_treemap(
             egui::StrokeKind::Inside,
         );
         if child_rect.width() > 44.0 && child_rect.height() > 24.0 {
+            let background = egui::Rgba::from(color);
+            let luminance =
+                0.2126 * background.r() + 0.7152 * background.g() + 0.0722 * background.b();
+            // At this luminance black and white offer the same contrast ratio.
+            let text_color = if luminance > 0.179 {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
             let painter = ui.painter().with_clip_rect(child_rect.shrink(5.0));
             let mut job = egui::text::LayoutJob::simple(
                 child.name.clone(),
                 egui::FontId::proportional(14.0),
-                Color32::WHITE,
+                text_color,
                 (child_rect.width() - 14.0).max(1.0),
             );
             job.wrap.max_rows = 1;
             job.wrap.break_anywhere = true;
             let label = painter.layout_job(job);
-            painter.galley(
-                child_rect.left_top() + Vec2::splat(7.0),
-                label,
-                Color32::WHITE,
-            );
+            painter.galley(child_rect.left_top() + Vec2::splat(7.0), label, text_color);
             if child_rect.height() > 48.0 {
                 painter.text(
                     child_rect.left_top() + Vec2::new(7.0, 28.0),
                     egui::Align2::LEFT_TOP,
                     crate::domain::format_bytes(node_bytes(child, allocated_size)),
                     egui::FontId::proportional(13.0),
-                    Color32::WHITE,
+                    text_color,
                 );
             }
         }
@@ -1720,6 +1740,10 @@ fn color_for(name: &str) -> Color32 {
         125 + ((hash >> 16) as u8 % 70),
     )
 }
+
+#[cfg(test)]
+#[path = "desktop_visual_tests.rs"]
+mod visual_tests;
 
 #[cfg(test)]
 mod tests {
