@@ -88,7 +88,7 @@ fn stopped_containers(engine: &str, days: u64, apply: bool) -> Result<()> {
         if entry["Id"] != id || state["Status"] != "exited" {
             continue;
         }
-        let stopped = chrono::DateTime::parse_from_rfc3339(
+        let stopped = super::timestamps::rfc3339_seconds(
             state["FinishedAt"]
                 .as_str()
                 .context("unknown container stop time")?,
@@ -97,7 +97,7 @@ fn stopped_containers(engine: &str, days: u64, apply: bool) -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
         if now
-            .checked_sub(stopped.timestamp().try_into()?)
+            .checked_sub(stopped)
             .is_some_and(|age| age >= days.saturating_mul(86400))
         {
             action(engine, &["container", "rm", id], apply)?;
@@ -245,7 +245,7 @@ fn simulator(target: Target, id: &str, home: &Path, days: u64, apply: bool) -> R
                 }
             }
             ensure!(newer, "preserving newest usable runtime on this platform");
-            let last = chrono::DateTime::parse_from_rfc3339(
+            let last = super::timestamps::rfc3339_seconds(
                 runtime["lastUsedAt"]
                     .as_str()
                     .context("missing runtime last-use date")?,
@@ -253,7 +253,6 @@ fn simulator(target: Target, id: &str, home: &Path, days: u64, apply: bool) -> R
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let last = u64::try_from(last.timestamp())?;
             ensure!(
                 now.checked_sub(last)
                     .is_some_and(|age| age >= days.saturating_mul(86400)),

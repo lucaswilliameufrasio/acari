@@ -214,7 +214,7 @@ fn is_protected_project_root(path: &std::path::Path) -> bool {
         "ProgramFiles(x86)",
         "ProgramData",
     ]
-    .iter()
+    .into_iter()
     .filter_map(std::env::var_os)
     .map(std::path::PathBuf::from)
     .collect::<Vec<_>>();

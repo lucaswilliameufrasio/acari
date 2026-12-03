@@ -18,7 +18,7 @@ pub fn send(title: &str, body: &str, urgency: Urgency) -> Result<(), String> {
             applescript_string(body),
             applescript_string(title)
         );
-        return run(Command::new("osascript").args(["-e", &script]));
+        run(Command::new("osascript").args(["-e", &script]))
     }
     #[cfg(not(target_os = "macos"))]
     {
