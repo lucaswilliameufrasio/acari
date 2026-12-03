@@ -191,6 +191,13 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
             .map(|(_, _, free)| free)
             .context("volume measurement unavailable")
     };
+    // After a removal, commit pending writes first: on Btrfs the space shows
+    // up only at the next commit, and an understated reading would make the
+    // goal look unmet and clean more targets than needed.
+    let measure_settled = || {
+        df::settle_volume(&home, df::SETTLE_TIMEOUT);
+        measure()
+    };
     let before = measure()?;
     let mut after = before;
     let mut results: Vec<Value> = Vec::new();
@@ -223,15 +230,18 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
                     code = 1;
                     Some(String::from_utf8_lossy(&out.stderr))
                 };
-                results.push(json!({"target":name, "details":String::from_utf8_lossy(&out.stdout), "freed":null,"error":error}));
-                after = measure()?;
+                let previous = after;
+                after = measure_settled()?;
+                results.push(json!({"target":name, "details":String::from_utf8_lossy(&out.stdout), "freed":null,
+                    "removed_logical_bytes":null,"volume_free_change_bytes":i128::from(after)-i128::from(previous),"error":error}));
                 continue;
             }
         };
         let path = target.resolved_path();
         if !path.try_exists()? {
             results.push(json!({
-                "target": target.name, "estimated_bytes": 0, "freed": 0, "error": null,
+                "target": target.name, "estimated_bytes": 0, "freed": 0, "removed_logical_bytes": 0,
+                "volume_free_change_bytes": null, "error": null,
                 "failed_paths": [], "failed_bytes": 0, "failed_paths_total": 0, "failed_paths_truncated": false,
             }));
             continue;
@@ -245,6 +255,7 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
         let mut failures = cleaner::FailureDetails::default();
         let mut freed = 0;
         let mut issue = None;
+        let mut volume_free_change_bytes = None;
         if !options.apply {
             failures = cleaner::removal_warnings(target);
         } else {
@@ -261,7 +272,11 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
                     &mut failures,
                 );
                 freed = result.reclaimed_bytes;
-                history::record_path_cleanup(path, freed, None);
+                let previous = after;
+                after = measure_settled()?;
+                let change = i128::from(after) - i128::from(previous);
+                volume_free_change_bytes = Some(change);
+                history::record_path_cleanup(path, freed, Some(change));
                 if result.errors != 0 {
                     issue = Some(
                         result
@@ -270,13 +285,14 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
                     );
                 }
             }
-            after = measure()?;
         }
         if issue.is_some() {
             code = 1;
         }
         results.push(json!({
-            "target": target.name, "estimated_bytes": scan.bytes, "freed": freed, "error": issue,
+            // `freed` is a deprecated alias of removed_logical_bytes.
+            "target": target.name, "estimated_bytes": scan.bytes, "freed": freed,
+            "removed_logical_bytes": freed, "volume_free_change_bytes": volume_free_change_bytes, "error": issue,
             "failed_paths": failures.failed_paths(), "failed_bytes": failures.failed_bytes,
             "failed_paths_total": failures.failed_paths_total(),
             "failed_paths_truncated": failures.failed_paths_truncated(),

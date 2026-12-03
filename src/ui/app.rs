@@ -598,6 +598,7 @@ fn handle_event(
             reclaimed_bytes,
             errors,
             cancelled,
+            volume_free_changes,
         } => {
             *phase = Phase::Finished;
             let tmpl = msg::tui_finished_status(lang);
@@ -613,13 +614,20 @@ fn handle_event(
                 .replace("{done}", &done.to_string())
                 .replace("{reclaimed}", &measured)
                 .replace("{errors}", &errors.to_string());
+            let volumes = msg::volume_free_changes(lang, &volume_free_changes);
+            if !volumes.is_empty() {
+                *status_line = format!("{status_line} {volumes}.");
+            }
             if cancelled {
                 *status_line = format!("{} ({})", status_line, msg::cleaning_cancelled(lang));
             }
             if !is_dry_run {
-                let time = history::format_local_time();
-                history::append_entry(&format!(
-                    "{time} | Clean completed | targets={done} reclaimed={reclaimed_bytes} errors={errors}"
+                history::append_entry(&history::clean_completed_line(
+                    "",
+                    done,
+                    reclaimed_bytes,
+                    &volume_free_changes,
+                    errors,
                 ));
             }
         }

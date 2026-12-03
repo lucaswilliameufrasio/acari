@@ -217,6 +217,21 @@ returned to the volume:
 | `volume_free_change_bytes` | execution (`null` in dry run) | Free space of the volume holding the folder after minus before. Net of any concurrent disk activity (can be negative), and `null` (never `0`) when it could not be measured. |
 | `volume_settled` | execution (`null` in dry run) | On Linux, pending writes of that filesystem are committed (`syncfs`, at most 30 s) before the second reading, so Btrfs shows the space it releases at its next commit. `false`: the commit timed out and the change can be understated. `null`: not applicable on this platform. The commit only writes data the kernel would flush within seconds anyway. |
 
+On Btrfs with compression, `st_blocks` reports the uncompressed size: a
+300 MB compressible file showed 300 MB allocated while the volume spent about
+11 MB on it. Previews (`allocated_bytes`, `estimated_bytes`) therefore
+overstate the gain by the compression ratio, and snapshots (snapper,
+timeshift) keep shared data allocated after deletion. Trust
+`volume_free_change_bytes` for what was recovered.
+
+The terminal, TUI, desktop and headless `clean` report the same way: per
+target the logical size removed (`removed_logical_bytes` in `--json`, with
+`freed` kept as a deprecated alias) and, for the run, `volume_free_changes`:
+each touched volume measured once before and once after (with the same
+bounded commit on Linux). History `Clean completed` lines write
+`removed_logical_bytes=` and `volume_free_changes=[path:change]` instead of
+`reclaimed=`.
+
 Migration from v1.0.1: `bytes` and `freed` are kept as deprecated aliases of
 `allocated_bytes` and `removed_logical_bytes` (`freed` stays `0` in a dry run)
 and will be removed in the next major version. History `path-cleanup` entries

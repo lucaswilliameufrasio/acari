@@ -451,6 +451,14 @@ impl Server {
                 &Default::default(),
                 &mut failures,
             );
+            // Let filesystems that release space at their next commit (Btrfs)
+            // show it before the second reading.
+            let volume_settled = free_before.and_then(|_| {
+                crate::infrastructure::df::settle_volume(
+                    volume_path.as_deref()?,
+                    crate::infrastructure::df::SETTLE_TIMEOUT,
+                )
+            });
             let volume_free_change_bytes = free_before
                 .zip(free_space())
                 .map(|(old, new)| i128::from(new) - i128::from(old));
@@ -468,6 +476,7 @@ impl Server {
                 "estimated_bytes": s.bytes,
                 "removed_entries": r.removed_entries,
                 "volume_free_change_bytes": volume_free_change_bytes,
+                "volume_settled": volume_settled,
                 "scan_errors": s.errors,
                 "likely_not_removable": dry_run.then(|| infra_cleaner::removal_warnings(&s.target)),
                 "note": "Open files on Unix can remain allocated after unlink. Unreadable directories have unknown size.",
@@ -714,15 +723,15 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
                 crate::infrastructure::df::volume_usage(volume).map(|(_, _, free)| free)
             },
             settle: |volume: &Path| {
-                crate::infrastructure::df::settle_volume(volume, VOLUME_SETTLE_TIMEOUT)
+                crate::infrastructure::df::settle_volume(
+                    volume,
+                    crate::infrastructure::df::SETTLE_TIMEOUT,
+                )
             },
         },
         history::record_path_cleanup,
     )
 }
-
-/// Longest wait for the volume to commit the deletion before measuring.
-const VOLUME_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Reads the volume's free space. `settle` runs between the deletion and the
 /// second reading so filesystems that release space at their next commit
@@ -941,7 +950,7 @@ fn tool_definitions() -> Value {
         {
             "name": "cleanup_history",
             "title": "Cleanup history",
-            "description": "Recent cleanups performed by acari (terminal, desktop and MCP). Sizes in entries are logical sizes of removed files (reclaimed=, removed_logical_bytes, and bytes in older path-cleanup entries), not space returned to the volume; path-cleanup entries carry volume_free_change_bytes when it was measured.",
+            "description": "Recent cleanups performed by acari (terminal, desktop and MCP). Sizes in entries are logical sizes of removed files (reclaimed=, removed_logical_bytes, and bytes in older path-cleanup entries), not space returned to the volume; path-cleanup entries carry volume_free_change_bytes and Clean completed lines volume_free_changes=[path:change] when measured.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "limit": { "type": "integer", "minimum": 1, "default": 20 } },
