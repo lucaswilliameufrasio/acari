@@ -49,16 +49,28 @@ pub fn append_entry(line: &str) {
     set_restrictive_permissions(&path);
 }
 
+/// One removed folder. Entries written up to v1.0.1 store the logical size
+/// as `bytes` and have no volume measurement.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct PathCleanup {
     pub path: PathBuf,
-    pub bytes: u64,
+    /// Sum of the removed files' lengths. Not the space returned to the volume.
+    #[serde(alias = "bytes")]
+    pub removed_logical_bytes: u64,
+    /// Free-space change of the folder's volume measured around the removal,
+    /// net of concurrent activity; `None` when it was not measured.
+    #[serde(default)]
+    pub volume_free_change_bytes: Option<i128>,
     pub at: u64,
     pub repository: Option<PathBuf>,
 }
 
-pub fn record_path_cleanup(path: PathBuf, bytes: u64) {
-    if bytes == 0 {
+pub fn record_path_cleanup(
+    path: PathBuf,
+    removed_logical_bytes: u64,
+    volume_free_change_bytes: Option<i128>,
+) {
+    if removed_logical_bytes == 0 {
         return;
     }
     let repository = path
@@ -73,7 +85,8 @@ pub fn record_path_cleanup(path: PathBuf, bytes: u64) {
         });
     let event = PathCleanup {
         path,
-        bytes,
+        removed_logical_bytes,
+        volume_free_change_bytes,
         repository,
         at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -137,6 +150,24 @@ pub fn format_local_time() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_cleanup_reads_legacy_entries_and_writes_explicit_fields() {
+        let legacy: PathCleanup =
+            serde_json::from_str(r#"{"path":"/r/target","bytes":7,"at":1,"repository":null}"#)
+                .unwrap();
+        assert_eq!(legacy.removed_logical_bytes, 7);
+        assert_eq!(legacy.volume_free_change_bytes, None);
+
+        let line = serde_json::to_value(PathCleanup {
+            volume_free_change_bytes: Some(-3),
+            ..legacy
+        })
+        .unwrap();
+        assert_eq!(line["removed_logical_bytes"], 7);
+        assert_eq!(line["volume_free_change_bytes"], -3);
+        assert!(line.get("bytes").is_none());
+    }
 
     #[test]
     fn history_path_ends_with_history_log() {

@@ -36,7 +36,10 @@ const INSTRUCTIONS: &str = "acari explains what fills the user's disk and cleans
 Start with disk_status (instant). For a breakdown use disk_guide: it returns the last saved \
 report when recent; refresh=true rescans the configured roots and can take minutes. \
 Cleanup tools (clean_targets, delete_build_dir) default to dry_run=true: show the user what \
-would be freed and only call again with dry_run=false after the user explicitly agrees. \
+would be removed and how much space it occupies now (not a promise of free space gained), and only \
+call again with dry_run=false after the user explicitly agrees. After a cleanup, report the volume's \
+measured free-space change (volume_free_change_bytes) as the space recovered, never the removed \
+files' logical size. \
 Games, media, downloads and app data are never deleted by acari: relay the finding's hint.";
 
 pub struct Server {
@@ -448,16 +451,23 @@ impl Server {
                 &Default::default(),
                 &mut failures,
             );
+            let volume_free_change_bytes = free_before
+                .zip(free_space())
+                .map(|(old, new)| i128::from(new) - i128::from(old));
             reclaimed_total = reclaimed_total.saturating_add(r.reclaimed_bytes);
             if !dry_run && !s.target.is_command() {
-                history::record_path_cleanup(s.target.resolved_path(), r.reclaimed_bytes);
+                history::record_path_cleanup(
+                    s.target.resolved_path(),
+                    r.reclaimed_bytes,
+                    volume_free_change_bytes,
+                );
             }
             errors_total = errors_total.saturating_add(r.errors);
             results.push(json!({
                 "target": s.target.name,
                 "estimated_bytes": s.bytes,
                 "removed_entries": r.removed_entries,
-                "volume_free_change_bytes":free_before.zip(free_space()).map(|(old,new)|i128::from(new)-i128::from(old)),
+                "volume_free_change_bytes": volume_free_change_bytes,
                 "scan_errors": s.errors,
                 "likely_not_removable": dry_run.then(|| infra_cleaner::removal_warnings(&s.target)),
                 "note": "Open files on Unix can remain allocated after unlink. Unreadable directories have unknown size.",
@@ -477,8 +487,10 @@ impl Server {
             } else {
                 "unmeasured".into()
             };
+            // Logical sizes, not freed space: targets can sit on different
+            // volumes, so each path-cleanup entry keeps its own volume change.
             history::append_entry(&format!(
-                "{} | Clean completed (mcp) | targets={} reclaimed={measured} errors={errors_total}",
+                "{} | Clean completed (mcp) | targets={} removed_logical_bytes={measured} errors={errors_total}",
                 history::format_local_time(),
                 scanned.len()
             ));
@@ -695,6 +707,55 @@ fn validate_build_dir(path: &Path) -> Result<(PathBuf, BuildKind), String> {
 }
 
 fn delete_build_dir(args: &Value) -> Result<Value, String> {
+    delete_build_dir_with(
+        args,
+        VolumeProbe {
+            free: |volume: &Path| {
+                crate::infrastructure::df::volume_usage(volume).map(|(_, _, free)| free)
+            },
+            settle: |volume: &Path| {
+                crate::infrastructure::df::settle_volume(volume, VOLUME_SETTLE_TIMEOUT)
+            },
+        },
+        history::record_path_cleanup,
+    )
+}
+
+/// Longest wait for the volume to commit the deletion before measuring.
+const VOLUME_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads the volume's free space. `settle` runs between the deletion and the
+/// second reading so filesystems that release space at their next commit
+/// (Btrfs) show it; it returns `None` where it does not apply.
+struct VolumeProbe<F, S> {
+    free: F,
+    settle: S,
+}
+
+const BUILD_DIR_PREVIEW_NOTE: &str = "allocated_bytes is the space the folder's files occupy on disk now, \
+hard links counted once. It is not a promise of how much free space the volume will gain: \
+compression, deduplication, reflinks, snapshots and files held open by running programs can make the gain smaller.";
+
+const BUILD_DIR_EXECUTION_NOTE: &str = "removed_logical_bytes is the sum of the removed files' sizes, \
+not the space returned to the volume. volume_free_change_bytes is the change in free space of the volume \
+holding the folder, measured before and after: it is net of any concurrent disk activity and null when \
+it could not be measured. volume_settled tells whether pending writes were committed before the second \
+reading (false: the commit timed out and the change can be understated on filesystems such as Btrfs that \
+release space at their next commit; null: not applicable on this platform or in a dry run). \
+`bytes` and `freed` are deprecated aliases of allocated_bytes and removed_logical_bytes.";
+
+/// `probe` measures the volume holding the folder and `record` writes the
+/// history entry; tests inject controlled readings and keep the user's
+/// history untouched.
+fn delete_build_dir_with(
+    args: &Value,
+    probe: VolumeProbe<impl FnMut(&Path) -> Option<u64>, impl FnOnce(&Path) -> Option<bool>>,
+    record: impl FnOnce(PathBuf, u64, Option<i128>),
+) -> Result<Value, String> {
+    let VolumeProbe {
+        free: mut volume_free,
+        settle,
+    } = probe;
     let raw = args
         .get("path")
         .and_then(Value::as_str)
@@ -710,7 +771,8 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         },
         |_| {},
     );
-    let bytes = data.dirs.get(&path).map_or(0, |s| s.bytes);
+    // explore measures allocated blocks, not file lengths.
+    let allocated_bytes = data.dirs.get(&path).map_or(0, |s| s.bytes);
     if !dry_run && data.errors != 0 {
         return Err("refusing deletion after an incomplete build directory scan".into());
     }
@@ -724,10 +786,14 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         delete_entire: true,
         ..Default::default()
     };
+    // validate_build_dir guarantees a parent; it stays on the same volume
+    // after the folder itself is gone.
+    let volume = path.parent().ok_or("no parent directory")?.to_owned();
+    let free_before = if dry_run { None } else { volume_free(&volume) };
     let mut failures = infra_cleaner::FailureDetails::default();
     let r = infra_cleaner::clean_target_detailed(
         &target,
-        bytes,
+        allocated_bytes,
         0,
         if dry_run {
             CleanMode::DryRun
@@ -738,16 +804,27 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         &Default::default(),
         &mut failures,
     );
+    let volume_settled = if dry_run { None } else { settle(&volume) };
+    let free_after = if dry_run { None } else { volume_free(&volume) };
+    let volume_free_change_bytes = free_before
+        .zip(free_after)
+        .map(|(before, after)| i128::from(after) - i128::from(before));
+    let removed_logical_bytes = (!dry_run).then_some(r.reclaimed_bytes);
     if !dry_run {
-        history::record_path_cleanup(path.clone(), r.reclaimed_bytes);
+        record(path.clone(), r.reclaimed_bytes, volume_free_change_bytes);
     }
     Ok(json!({
         "dry_run": dry_run,
         "path": path,
         "kind": kind,
         "unmeasured_paths": data.unmeasured_paths,
-        "bytes": bytes,
-        "freed": if dry_run {0} else {r.reclaimed_bytes},
+        "allocated_bytes": allocated_bytes,
+        "removed_logical_bytes": removed_logical_bytes,
+        "volume_free_change_bytes": volume_free_change_bytes,
+        "volume_settled": volume_settled,
+        "bytes": allocated_bytes,
+        "freed": removed_logical_bytes.unwrap_or(0),
+        "note": if dry_run { BUILD_DIR_PREVIEW_NOTE } else { BUILD_DIR_EXECUTION_NOTE },
         "errors": r.errors,
         "error_detail": r.error_detail,
         "failed_paths": failures.failed_paths(),
@@ -835,7 +912,7 @@ fn tool_definitions() -> Value {
         {
             "name": "clean_targets",
             "title": "Clean targets",
-            "description": "Clean acari targets. dry_run defaults to true. Only apply after the user agrees. Dangerous targets need allow_dangerous=true; administrator operations are report-only.",
+            "description": "Clean acari targets. dry_run defaults to true. Only apply after the user agrees. Dangerous targets need allow_dangerous=true; administrator operations are report-only. Per result: estimated_bytes is the size measured before cleaning, not a promise of free space; freed is the logical size of the removed files (or a supported command's own report), not the space returned to the volume; volume_free_change_bytes is the volume's free-space change measured before and after, net of concurrent activity, null when not measured.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -850,7 +927,7 @@ fn tool_definitions() -> Value {
         {
             "name": "delete_build_dir",
             "title": "Delete a project build folder",
-            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees.",
+            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees. allocated_bytes is the space the folder occupies now (not a promise of free space gained). After deletion, removed_logical_bytes is the sum of the removed files' sizes and volume_free_change_bytes the measured change in the volume's free space (net of concurrent activity, null when not measured): report the latter as space recovered. bytes and freed are deprecated aliases of allocated_bytes and removed_logical_bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -864,7 +941,7 @@ fn tool_definitions() -> Value {
         {
             "name": "cleanup_history",
             "title": "Cleanup history",
-            "description": "Recent cleanups performed by acari (terminal, desktop and MCP).",
+            "description": "Recent cleanups performed by acari (terminal, desktop and MCP). Sizes in entries are logical sizes of removed files (reclaimed=, removed_logical_bytes, and bytes in older path-cleanup entries), not space returned to the volume; path-cleanup entries carry volume_free_change_bytes when it was measured.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "limit": { "type": "integer", "minimum": 1, "default": 20 } },
@@ -993,10 +1070,132 @@ mod tests {
         let dry = delete_build_dir(&json!({ "path": target })).unwrap();
         assert_eq!(dry["dry_run"], true);
         assert!(target.exists());
-        assert!(dry["bytes"].as_u64().unwrap() >= 10_000);
+        assert!(dry["allocated_bytes"].as_u64().unwrap() >= 10_000);
+        assert_eq!(dry["bytes"], dry["allocated_bytes"], "deprecated alias");
+        assert_eq!(dry["removed_logical_bytes"], Value::Null);
+        assert_eq!(dry["volume_free_change_bytes"], Value::Null);
+        assert_eq!(dry["volume_settled"], Value::Null);
+        assert_eq!(
+            dry["freed"], 0,
+            "deprecated alias keeps its v1.0.1 dry-run value"
+        );
+        assert!(dry["note"].as_str().unwrap().contains("not a promise"));
         assert_eq!(dry["failed_paths"], json!([]));
         assert_eq!(dry["failed_bytes"], 0);
         assert_eq!(dry["failed_paths_total"], 0);
         assert_eq!(dry["failed_paths_truncated"], false);
+    }
+
+    /// Project with a sparse file: 64 MiB of logical length, almost nothing allocated.
+    #[cfg(unix)]
+    fn sparse_build_dir() -> (tempfile::TempDir, PathBuf) {
+        const LOGICAL: u64 = 64 * 1024 * 1024;
+        let home = dirs::home_dir().unwrap().canonicalize().unwrap();
+        let temp = tempfile::tempdir_in(&home).unwrap();
+        let project = temp.path().join("crate");
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::File::create(project.join("target/debug/sparse.bin"))
+            .unwrap()
+            .set_len(LOGICAL)
+            .unwrap();
+        (temp, project.join("target"))
+    }
+
+    // Regression: v1.0.1 previewed allocated bytes as `bytes` but reported the
+    // removed files' logical length as `freed`, and neither was the volume's
+    // free-space change.
+    #[cfg(unix)]
+    #[test]
+    fn delete_build_dir_separates_allocated_logical_and_volume_change() {
+        let (_temp, target) = sparse_build_dir();
+
+        let dry = delete_build_dir_with(
+            &json!({ "path": target }),
+            VolumeProbe {
+                free: |_: &Path| -> Option<u64> { panic!("a dry run must not measure the volume") },
+                settle: |_: &Path| -> Option<bool> { panic!("a dry run must not sync the volume") },
+            },
+            |_, _, _| panic!("a dry run must not write history"),
+        )
+        .unwrap();
+        let allocated = dry["allocated_bytes"].as_u64().unwrap();
+        assert!(
+            allocated < 64 * 1024 * 1024 / 2,
+            "sparse file allocated {allocated}"
+        );
+        assert!(target.exists());
+
+        let mut readings = [1_000_000_u64, 1_250_000].into_iter();
+        let mut volumes = Vec::new();
+        let mut recorded = None;
+        let done = delete_build_dir_with(
+            &json!({ "path": target, "dry_run": false }),
+            VolumeProbe {
+                free: |volume: &Path| {
+                    volumes.push(volume.to_owned());
+                    readings.next()
+                },
+                settle: |_: &Path| Some(true),
+            },
+            |path, logical, change| recorded = Some((path, logical, change)),
+        )
+        .unwrap();
+        assert!(!target.exists());
+        assert_eq!(done["errors"], 0, "{done}");
+        let logical = done["removed_logical_bytes"].as_u64().unwrap();
+        assert_eq!(logical, 64 * 1024 * 1024);
+        assert!(logical > done["allocated_bytes"].as_u64().unwrap());
+        assert_eq!(done["volume_free_change_bytes"], 250_000);
+        assert_eq!(done["volume_settled"], true);
+        assert_eq!(
+            done["freed"], logical,
+            "deprecated alias of removed_logical_bytes"
+        );
+        assert_eq!(done["bytes"], done["allocated_bytes"]);
+        assert_eq!(volumes, vec![target.parent().unwrap().to_owned(); 2]);
+        assert_eq!(
+            recorded,
+            Some((target.clone(), logical, Some(250_000))),
+            "history keeps the logical size apart from the volume change"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_build_dir_reports_unmeasured_volume_change_as_null() {
+        for readings in [[None, Some(5)], [Some(5), None]] {
+            let (_temp, target) = sparse_build_dir();
+            let mut readings = readings.into_iter();
+            let done = delete_build_dir_with(
+                &json!({ "path": target, "dry_run": false }),
+                VolumeProbe {
+                    free: |_: &Path| readings.next().flatten(),
+                    settle: |_: &Path| Some(false),
+                },
+                |_, _, change| assert_eq!(change, None),
+            )
+            .unwrap();
+            assert_eq!(done["volume_free_change_bytes"], Value::Null, "{done}");
+            assert!(done["removed_logical_bytes"].as_u64().unwrap() > 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_build_dir_reports_a_shrinking_volume_as_negative_change() {
+        let (_temp, target) = sparse_build_dir();
+        let mut readings = [900_u64, 400].into_iter();
+        let done = delete_build_dir_with(
+            &json!({ "path": target, "dry_run": false }),
+            VolumeProbe {
+                free: |_: &Path| readings.next(),
+                settle: |_: &Path| None,
+            },
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(done["volume_free_change_bytes"], -500);
+        assert_eq!(done["volume_settled"], Value::Null);
     }
 }

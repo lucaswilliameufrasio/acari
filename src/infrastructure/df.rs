@@ -89,6 +89,36 @@ pub fn volume_usage(path: &std::path::Path) -> Option<(u64, u64, u64)> {
     }
 }
 
+/// Commit pending writes of the filesystem holding `path` (Linux `syncfs`)
+/// so space released by a deletion is visible to the next free-space
+/// reading. It only flushes data the kernel would write within seconds
+/// anyway; it never discards anything. Returns `Some(false)` when the
+/// commit outlives `timeout` (it then finishes in the background) and
+/// `None` where it does not apply.
+pub fn settle_volume(path: &std::path::Path, timeout: std::time::Duration) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let dir = std::fs::File::open(path).ok()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: the descriptor stays open while `dir` lives in this thread.
+            let ok = unsafe { libc::syncfs(dir.as_raw_fd()) } == 0;
+            let _ = tx.send(ok);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(true) => Some(true),
+            Ok(false) => None,
+            Err(_) => Some(false),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, timeout);
+        None
+    }
+}
+
 pub fn disk_overview() -> DiskOverview {
     #[cfg(target_os = "macos")]
     let path = "/System/Volumes/Data";
@@ -127,6 +157,24 @@ pub fn disk_overview() -> DiskOverview {
         free,
         usage_percent,
         purgeable,
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settle_volume_commits_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = super::settle_volume(dir.path(), std::time::Duration::from_secs(30));
+        assert_eq!(result, Some(true));
+        assert_eq!(
+            super::settle_volume(
+                &dir.path().join("missing"),
+                std::time::Duration::from_secs(1)
+            ),
+            None
+        );
     }
 }
 
