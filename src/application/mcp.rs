@@ -750,7 +750,7 @@ not the space returned to the volume. volume_free_change_bytes is the change in 
 holding the folder, measured before and after: it is net of any concurrent disk activity and null when \
 it could not be measured. volume_settled tells whether pending writes were committed before the second \
 reading (false: the commit timed out and the change can be understated on filesystems such as Btrfs that \
-release space at their next commit; null: not applicable on this platform or in a dry run). \
+release space at their next commit; null: not applicable (dry run, another platform, or a filesystem that frees space immediately)). \
 `bytes` and `freed` are deprecated aliases of allocated_bytes and removed_logical_bytes.";
 
 /// `probe` measures the volume holding the folder and `record` writes the
