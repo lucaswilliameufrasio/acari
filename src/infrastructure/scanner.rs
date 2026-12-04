@@ -254,10 +254,7 @@ fn estimate_simctl_erase(_pool: &Arc<ThreadPool>) -> Option<(u64, u64)> {
 
 #[cfg(target_os = "macos")]
 fn estimate_apfs_snapshots() -> Option<(u64, u64)> {
-    let snap_count = match exec::run_command_get_stdout(&["tmutil", "listlocalsnapshots", "/"]) {
-        Ok(stdout) => exec::parse_tmutil_list_output_checked(&stdout)?,
-        Err(_) => return None,
-    };
+    let snap_count = super::snapshots::time_machine_count("/")?;
 
     // Cache the diskutil query per process so concurrent command-target
     // estimates never re-spawn the (relatively expensive) subprocess.

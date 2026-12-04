@@ -7,10 +7,13 @@ pub mod distro;
 pub mod du;
 pub mod exec;
 pub mod explore;
+#[cfg(target_os = "linux")]
+pub mod extents;
 pub mod history;
 pub mod notify;
 pub mod scanner;
 pub mod schedule;
+pub mod snapshots;
 pub mod state;
 
 #[cfg(target_os = "linux")]
