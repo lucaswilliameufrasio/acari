@@ -8,4 +8,5 @@ pub mod maintenance;
 pub mod mcp;
 pub mod scanner;
 pub mod setup;
+mod timestamps;
 pub mod worktrees;

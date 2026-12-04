@@ -24,9 +24,10 @@ jobs:
     steps:
       - name: Validate version format
         id: version-check
+        env:
+          RAW: ${{ inputs.version }}
         run: |
-          RAW="${{ inputs.version }}"
-          CLEAN="$(echo "$RAW" | sed 's/^v//')"
+          CLEAN="${RAW#v}"
           echo "version=$CLEAN" >> "$GITHUB_OUTPUT"
           if ! echo "$CLEAN" | grep -qP '^\d+\.\d+\.\d+$'; then
             echo "error: version must be semver format (e.g., 0.3.2 or v0.3.2)"

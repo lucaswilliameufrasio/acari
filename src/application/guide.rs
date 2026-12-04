@@ -338,10 +338,7 @@ fn explain_recurring(
             let Ok(bytes) = bytes.parse::<u64>() else {
                 continue;
             };
-            let Ok(time) = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S") else {
-                continue;
-            };
-            let Ok(at) = u64::try_from(time.and_utc().timestamp()) else {
+            let Ok(at) = super::timestamps::legacy_utc_seconds(stamp) else {
                 continue;
             };
             Some((group(Path::new(path), None), bytes, at))
@@ -1174,10 +1171,8 @@ mod tests {
             idle_days: None,
             details: vec![],
         }];
-        let now = chrono::NaiveDateTime::parse_from_str("2026-11-26 09:00:00", "%Y-%m-%d %H:%M:%S")
-            .unwrap()
-            .and_utc()
-            .timestamp() as u64;
+        let now =
+            crate::application::timestamps::legacy_utc_seconds("2026-11-26 09:00:00").unwrap();
         explain_recurring(&mut findings, &history, &ExploreData::default(), &[], now);
         assert_eq!(findings[0].category, Category::Recurring);
         assert!(findings[0].hint.contains(&format_bytes(38_000_000_000)));
