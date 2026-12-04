@@ -119,6 +119,99 @@ pub fn settle_volume(path: &std::path::Path, timeout: std::time::Duration) -> Op
     }
 }
 
+pub use crate::domain::VolumeFreeChange;
+
+/// Longest wait for a volume to commit a deletion before measuring.
+pub const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads each touched volume's free space once before a cleanup and once
+/// after it, so several targets on one volume are not measured against
+/// each other's deletions.
+pub struct VolumeTracker<F, S> {
+    free: F,
+    settle: S,
+    volumes: Vec<(VolumeKey, std::path::PathBuf, Option<u64>)>,
+}
+
+type VolumeKey = std::path::PathBuf;
+
+/// Identify the volume of `path` (its device on Unix, its root elsewhere),
+/// using the nearest existing ancestor.
+fn volume_key(path: &std::path::Path) -> Option<(VolumeKey, std::path::PathBuf)> {
+    let existing = path.ancestors().find(|p| p.exists())?.to_path_buf();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = std::fs::metadata(&existing).ok()?.dev();
+        Some((std::path::PathBuf::from(dev.to_string()), existing))
+    }
+    #[cfg(not(unix))]
+    {
+        let root = existing.components().next()?.as_os_str().into();
+        Some((root, existing))
+    }
+}
+
+impl VolumeTracker<fn(&std::path::Path) -> Option<u64>, fn(&std::path::Path) -> Option<bool>> {
+    pub fn system() -> Self {
+        Self::new(
+            |path| volume_usage(path).map(|(_, _, free)| free),
+            |path| settle_volume(path, SETTLE_TIMEOUT),
+        )
+    }
+}
+
+impl<F, S> VolumeTracker<F, S>
+where
+    F: FnMut(&std::path::Path) -> Option<u64>,
+    S: FnMut(&std::path::Path) -> Option<bool>,
+{
+    pub fn new(free: F, settle: S) -> Self {
+        Self {
+            free,
+            settle,
+            volumes: Vec::new(),
+        }
+    }
+
+    /// Record the volume holding `path` before anything on it is removed.
+    pub fn track(&mut self, path: &std::path::Path) {
+        let Some((key, probe)) = volume_key(path) else {
+            return;
+        };
+        if self.volumes.iter().any(|(k, _, _)| *k == key) {
+            return;
+        }
+        let before = (self.free)(&probe);
+        self.volumes.push((key, probe, before));
+    }
+
+    /// Commit pending writes and read every tracked volume again.
+    pub fn finish(mut self) -> Vec<VolumeFreeChange> {
+        self.volumes
+            .into_iter()
+            .map(|(_, probe, before)| {
+                // The probe may be gone (it was the parent of a removed
+                // target): settle and read through its nearest ancestor.
+                let existing = probe
+                    .ancestors()
+                    .find(|p| p.exists())
+                    .unwrap_or(&probe)
+                    .to_path_buf();
+                let settled = (self.settle)(&existing);
+                let after = (self.free)(&existing);
+                VolumeFreeChange {
+                    volume: probe,
+                    change_bytes: before
+                        .zip(after)
+                        .map(|(before, after)| i128::from(after) - i128::from(before)),
+                    settled,
+                }
+            })
+            .collect()
+    }
+}
+
 pub fn disk_overview() -> DiskOverview {
     #[cfg(target_os = "macos")]
     let path = "/System/Volumes/Data";
@@ -157,6 +250,54 @@ pub fn disk_overview() -> DiskOverview {
         free,
         usage_percent,
         purgeable,
+    }
+}
+
+#[cfg(test)]
+mod tracker_tests {
+    use super::*;
+
+    #[test]
+    fn one_reading_per_volume_before_and_after() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut readings = [100_u64, 160].into_iter();
+        let mut calls = 0;
+        let mut tracker = VolumeTracker::new(
+            |_: &std::path::Path| {
+                calls += 1;
+                readings.next()
+            },
+            |_: &std::path::Path| Some(true),
+        );
+        tracker.track(&a);
+        tracker.track(&b);
+        std::fs::remove_dir(&a).unwrap();
+        let changes = tracker.finish();
+        assert_eq!(calls, 2, "same volume measured once before and once after");
+        assert_eq!(
+            changes,
+            vec![VolumeFreeChange {
+                volume: a,
+                change_bytes: Some(60),
+                settled: Some(true),
+            }]
+        );
+    }
+
+    #[test]
+    fn failed_reading_is_unmeasured_not_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut readings = [Some(5_u64), None].into_iter();
+        let mut tracker = VolumeTracker::new(
+            |_: &std::path::Path| readings.next().flatten(),
+            |_: &std::path::Path| None,
+        );
+        tracker.track(temp.path());
+        assert_eq!(tracker.finish()[0].change_bytes, None);
     }
 }
 

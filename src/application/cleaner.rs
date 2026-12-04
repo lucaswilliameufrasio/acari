@@ -39,6 +39,7 @@ pub fn start_background_clean_with_cancel(
         let mut errors = 0_u64;
 
         let total_targets = targets.len() as u64;
+        let mut volumes = crate::infrastructure::df::VolumeTracker::system();
         for (target, estimated_bytes, estimated_entries) in targets {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -50,6 +51,11 @@ pub fn start_background_clean_with_cancel(
                 total_targets,
                 elapsed_seconds: 0,
             });
+            if mode == CleanMode::Execute && !target.is_command() {
+                // Measure from the parent: the target itself may be removed.
+                let path = target.resolved_path();
+                volumes.track(path.parent().unwrap_or(&path));
+            }
             let mut failures = if mode == CleanMode::DryRun {
                 infra_cleaner::removal_warnings(&target)
             } else {
@@ -95,6 +101,7 @@ pub fn start_background_clean_with_cancel(
             reclaimed_bytes,
             errors,
             cancelled: cancel.load(Ordering::Relaxed),
+            volume_free_changes: volumes.finish(),
         });
     })
 }

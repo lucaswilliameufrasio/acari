@@ -98,6 +98,36 @@ pub fn record_path_cleanup(
     }
 }
 
+/// `Clean completed` line. Sizes are logical sizes of removed files; each
+/// volume's measured free-space change is listed separately.
+pub fn clean_completed_line(
+    source: &str,
+    targets: u64,
+    removed_logical_bytes: u64,
+    volumes: &[crate::domain::VolumeFreeChange],
+    errors: u64,
+) -> String {
+    let changes: Vec<String> = volumes
+        .iter()
+        .map(|v| {
+            let change = v
+                .change_bytes
+                .map_or_else(|| "unmeasured".to_owned(), |c| c.to_string());
+            format!("{}:{change}", v.volume.display())
+        })
+        .collect();
+    let source = if source.is_empty() {
+        String::new()
+    } else {
+        format!(" ({source})")
+    };
+    format!(
+        "{} | Clean completed{source} | targets={targets} removed_logical_bytes={removed_logical_bytes} volume_free_changes=[{}] errors={errors}",
+        format_local_time(),
+        changes.join(",")
+    )
+}
+
 /// Read all history log entries (most recent last), or an empty vec if none.
 pub fn read_entries() -> Vec<String> {
     read_entries_at(&history_path())

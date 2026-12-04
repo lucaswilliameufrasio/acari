@@ -417,6 +417,7 @@ impl DesktopApp {
                         reclaimed_bytes,
                         errors,
                         cancelled,
+                        volume_free_changes,
                         ..
                     } => {
                         self.cleanup_status = if !self.dry_run
@@ -424,22 +425,29 @@ impl DesktopApp {
                                 *selected && !target.has_measured_cleanup()
                             }) {
                             format!(
-                                "Operação concluída; total recuperado não medido. Erros: {errors}{}.",
+                                "Operação concluída; tamanho removido não medido. Erros: {errors}{}.",
                                 if cancelled { " (cancelada)" } else { "" }
                             )
                         } else {
                             format!(
                                 "{}{}; {} erros{}.",
                                 if self.dry_run {
-                                    "Simulação — estimativa: "
+                                    "Simulação — estimativa (não é promessa de espaço livre): "
                                 } else {
-                                    "Limpeza — espaço liberado: "
+                                    "Limpeza — removidos (tamanho lógico): "
                                 },
                                 crate::domain::format_bytes(reclaimed_bytes),
                                 errors,
                                 if cancelled { " (cancelada)" } else { "" }
                             )
                         };
+                        let volumes = crate::i18n::msg::volume_free_changes(
+                            crate::i18n::Language::Portuguese,
+                            &volume_free_changes,
+                        );
+                        if !volumes.is_empty() {
+                            self.cleanup_status.push_str(&format!(" {volumes}."));
+                        }
                         if !self.dry_run {
                             let estimate: u64 = self
                                 .targets
@@ -2471,6 +2479,11 @@ mod tests {
             reclaimed_bytes: 12,
             errors: 1,
             cancelled: true,
+            volume_free_changes: vec![crate::domain::VolumeFreeChange {
+                volume: "/tmp".into(),
+                change_bytes: Some(-2048),
+                settled: Some(false),
+            }],
         })
         .unwrap();
         let mut app = super::DesktopApp {
@@ -2494,6 +2507,14 @@ mod tests {
 
         assert!(app.cleanup_status.contains("cancelada"));
         assert!(app.cleanup_status.contains("1 erros"));
+        assert!(app.cleanup_status.contains("removidos (tamanho lógico)"));
+        assert!(
+            app.cleanup_status.contains(
+                "Espaço livre no volume (/tmp): -2.00 KB (pode subir após o disco gravar)"
+            ),
+            "{}",
+            app.cleanup_status
+        );
         assert_eq!(app.cleanup_errors, vec!["Cache: permission denied"]);
         assert!(!app.cleanup_status.contains("permission denied"));
         assert!(app.cleanup_status.contains("Verifique os alvos novamente"));
@@ -2509,6 +2530,7 @@ mod tests {
             reclaimed_bytes: 12,
             errors: 0,
             cancelled: false,
+            volume_free_changes: vec![],
         })
         .unwrap();
         let target = CleanTarget {

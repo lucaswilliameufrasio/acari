@@ -132,32 +132,32 @@ pub mod msg {
 
     pub fn target_cleaned(lang: Language) -> &'static str {
         s(
-            "[{mode}] {name}: recuperados={reclaimed} removidos={removed} erros={errors}",
-            "[{mode}] {name}: reclaimed={reclaimed} removed={removed} errors={errors}",
+            "[{mode}] {name}: {size_label}={reclaimed} removidos={removed} erros={errors}",
+            "[{mode}] {name}: {size_label}={reclaimed} removed={removed} errors={errors}",
             lang,
         )
     }
 
     pub fn target_cleaned_with_errors(lang: Language) -> &'static str {
         s(
-            "[{mode}] {name}: recuperados={reclaimed} removidos={removed} erros={errors} (falhas de permissão ou exclusão detectadas)",
-            "[{mode}] {name}: reclaimed={reclaimed} removed={removed} errors={errors} (permission or deletion failures detected)",
+            "[{mode}] {name}: {size_label}={reclaimed} removidos={removed} erros={errors} (falhas de permissão ou exclusão detectadas)",
+            "[{mode}] {name}: {size_label}={reclaimed} removed={removed} errors={errors} (permission or deletion failures detected)",
             lang,
         )
     }
 
     pub fn cleaning_finished(lang: Language) -> &'static str {
         s(
-            "Limpeza concluída. Alvos: {n}, recuperados: {size}, erros: {errors}",
-            "Cleaning finished. Targets: {n}, reclaimed bytes: {size}, errors: {errors}",
+            "Limpeza concluída. Alvos: {n}, tamanho lógico removido: {size}, erros: {errors}",
+            "Cleaning finished. Targets: {n}, logical size removed: {size}, errors: {errors}",
             lang,
         )
     }
 
     pub fn dry_run_finished(lang: Language) -> &'static str {
         s(
-            "Simulação concluída. Alvos: {n}, recuperados: {size}, erros: {errors}",
-            "Dry-run cleaning finished. Targets: {n}, reclaimed bytes: {size}, errors: {errors}",
+            "Simulação concluída. Alvos: {n}, tamanho estimado: {size} (não é promessa de espaço livre), erros: {errors}",
+            "Dry-run cleaning finished. Targets: {n}, estimated size: {size} (not a promise of free space), errors: {errors}",
             lang,
         )
     }
@@ -212,10 +212,59 @@ pub mod msg {
 
     pub fn tui_finished_status(lang: Language) -> &'static str {
         s(
-            "Limpeza concluída: {done} alvos, {reclaimed} recuperados, {errors} erros.",
-            "Cleaning finished: {done} targets, {reclaimed} reclaimed, {errors} errors.",
+            "Limpeza concluída: {done} alvos, {reclaimed} removidos (tamanho lógico), {errors} erros.",
+            "Cleaning finished: {done} targets, {reclaimed} removed (logical size), {errors} errors.",
             lang,
         )
+    }
+
+    /// Label of a per-target size: what was removed, or what a dry run estimates.
+    pub fn target_size_label(lang: Language, dry_run: bool) -> &'static str {
+        match (dry_run, lang) {
+            (true, Language::Portuguese) => "estimado",
+            (true, Language::English) => "estimated",
+            (false, Language::Portuguese) => "tamanho_lógico",
+            (false, Language::English) => "logical_size",
+        }
+    }
+
+    /// "Volume free space: +1.2 GB" per touched volume; empty when none.
+    pub fn volume_free_changes(
+        lang: Language,
+        changes: &[crate::domain::VolumeFreeChange],
+    ) -> String {
+        let parts: Vec<String> = changes
+            .iter()
+            .map(|change| {
+                let value = match change.change_bytes {
+                    Some(bytes) => {
+                        let size = crate::domain::format_bytes(
+                            u64::try_from(bytes.unsigned_abs()).unwrap_or(u64::MAX),
+                        );
+                        let sign = if bytes < 0 { "-" } else { "+" };
+                        let lag = if change.settled == Some(false) {
+                            match lang {
+                                Language::Portuguese => " (pode subir após o disco gravar)",
+                                Language::English => " (may grow once the disk commits)",
+                            }
+                        } else {
+                            ""
+                        };
+                        format!("{sign}{size}{lag}")
+                    }
+                    None => match lang {
+                        Language::Portuguese => "não medido".into(),
+                        Language::English => "not measured".into(),
+                    },
+                };
+                format!(
+                    "{} ({}): {value}",
+                    s("Espaço livre no volume", "Volume free space", lang),
+                    change.volume.display()
+                )
+            })
+            .collect();
+        parts.join("; ")
     }
 
     pub fn tui_cancel_hint(lang: Language) -> &'static str {

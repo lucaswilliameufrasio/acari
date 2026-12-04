@@ -155,7 +155,7 @@ pub async fn run_headless_with_discovery_errors(
                                 "{target_name}: {}",
                                 match lang {
                                     Language::English => "completed bytes not measured",
-                                    Language::Portuguese => "espaço recuperado não medido",
+                                    Language::Portuguese => "tamanho removido não medido",
                                 }
                             );
                             continue;
@@ -174,8 +174,15 @@ pub async fn run_headless_with_discovery_errors(
                     if clean_mode == CleanMode::Execute && !target.is_command() {
                         history::record_path_cleanup(target.resolved_path(), reclaimed_bytes, None);
                     }
+                    let removed_logical = if clean_mode == CleanMode::DryRun {
+                        None
+                    } else {
+                        target.has_measured_cleanup().then_some(reclaimed_bytes)
+                    };
+                    // `freed` is a deprecated alias of removed_logical_bytes (0 in a dry run).
                     cleanup_results.push(serde_json::json!({"target":target_name,"estimated_bytes":estimated,
-                        "freed": if clean_mode==CleanMode::DryRun {Some(0)} else { target.has_measured_cleanup().then_some(reclaimed_bytes) },
+                        "removed_logical_bytes": removed_logical,
+                        "freed": if clean_mode==CleanMode::DryRun {Some(0)} else { removed_logical },
                         "removed_entries":removed_entries,"errors":errors,"failed_bytes":failed_bytes,"failed_paths":failed_paths,
                         "failed_paths_total": failed_paths_total,
                         "failed_paths_truncated": failed_paths_total > failed_paths.len() as u64}));
@@ -199,6 +206,7 @@ pub async fn run_headless_with_discovery_errors(
                 reclaimed_bytes,
                 errors,
                 cancelled,
+                volume_free_changes,
             } => {
                 if waiting_clean_finish {
                     if json {
@@ -209,6 +217,7 @@ pub async fn run_headless_with_discovery_errors(
                             errors,
                             clean_mode,
                             cancelled,
+                            &volume_free_changes,
                         );
                     } else {
                         print_cleaning_finished(
@@ -218,12 +227,16 @@ pub async fn run_headless_with_discovery_errors(
                             clean_mode,
                             lang,
                             cancelled,
+                            &volume_free_changes,
                         );
                     }
                     if clean_mode == CleanMode::Execute {
-                        let time = history::format_local_time();
-                        history::append_entry(&format!(
-                            "{time} | Clean completed | targets={cleaned_targets} reclaimed={reclaimed_bytes} errors={errors}"
+                        history::append_entry(&history::clean_completed_line(
+                            "",
+                            cleaned_targets,
+                            reclaimed_bytes,
+                            &volume_free_changes,
+                            errors,
                         ));
                     }
                     if cancelled {
@@ -231,7 +244,7 @@ pub async fn run_headless_with_discovery_errors(
                     }
                     if errors > 0 {
                         bail!(
-                            "cleaning finished with {errors} error(s) after reclaiming {reclaimed_bytes} bytes"
+                            "cleaning finished with {errors} error(s) after removing {reclaimed_bytes} bytes (logical size)"
                         );
                     }
                 }

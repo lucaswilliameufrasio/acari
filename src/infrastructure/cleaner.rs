@@ -175,6 +175,29 @@ fn remove_entry_contents_with_progress(
     RemovalOutcome::default()
 }
 
+/// True unless another hard link to the same file was already counted.
+fn first_link(metadata: &fs::Metadata, seen: &mut std::collections::HashSet<(u64, u64)>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Removing a link lowers the count of the rest, so a file seen with
+        // several links stays remembered even when its last link shows one.
+        let key = (metadata.dev(), metadata.ino());
+        if seen.contains(&key) {
+            return false;
+        }
+        if metadata.nlink() > 1 {
+            seen.insert(key);
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, seen);
+        true
+    }
+}
+
 fn remove_directory_contents(
     path: &Path,
     remove_root: bool,
@@ -183,6 +206,9 @@ fn remove_directory_contents(
 ) -> RemovalOutcome {
     let mut stack = vec![(path.to_path_buf(), false)];
     let mut outcome = RemovalOutcome::complete(0, 0);
+    // A file with several hard links inside the target is one file: count
+    // its length once, not once per link.
+    let mut linked_files = std::collections::HashSet::new();
     while let Some((current, is_post_order)) = stack.pop() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return outcome.failed();
@@ -224,11 +250,12 @@ fn remove_directory_contents(
                 }
             };
             if child_metadata.file_type().is_symlink() || child_metadata.is_file() {
-                let size = if child_metadata.is_file() {
-                    child_metadata.len()
-                } else {
-                    0
-                };
+                let size =
+                    if child_metadata.is_file() && first_link(&child_metadata, &mut linked_files) {
+                        child_metadata.len()
+                    } else {
+                        0
+                    };
                 if remove_with_retry(&child, path, |p| fs::remove_file(p)).is_err() {
                     outcome.record_failure(&child, size);
                     continue;
@@ -2073,5 +2100,30 @@ mod tests {
         assert_eq!(result.errors, 1);
         assert!(fs::symlink_metadata(&link).is_ok());
         assert_eq!(fs::read(outside.join("precious.txt")).unwrap(), b"keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_links_inside_a_target_count_their_length_once() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("a")).unwrap();
+        fs::write(target.join("a/file"), vec![7u8; 4096]).unwrap();
+        fs::hard_link(target.join("a/file"), target.join("link")).unwrap();
+        fs::write(target.join("other"), vec![1u8; 100]).unwrap();
+        let outcome = super::remove_directory_contents(
+            &target,
+            true,
+            &mut |_| {},
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert!(outcome.complete);
+        assert!(!target.exists());
+        assert_eq!(outcome.reclaimed_bytes, 4096 + 100);
+        assert_eq!(
+            outcome.removed_entries, 3,
+            "every link is still a removed entry"
+        );
     }
 }

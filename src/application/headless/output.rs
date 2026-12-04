@@ -70,15 +70,42 @@ pub fn print_cleaning_finished_json(
     errors: u64,
     mode: CleanMode,
     cancelled: bool,
+    volume_free_changes: &[crate::domain::VolumeFreeChange],
 ) {
+    println!(
+        "{}",
+        cleaning_finished_json(
+            results,
+            cleaned_targets,
+            reclaimed_bytes,
+            errors,
+            mode,
+            cancelled,
+            volume_free_changes
+        )
+    );
+}
+
+/// `reclaimed_bytes` is a deprecated alias: the estimate in a dry run and
+/// `removed_logical_bytes` otherwise. Only `volume_free_changes` measures
+/// space returned to a volume.
+pub(crate) fn cleaning_finished_json(
+    results: &[serde_json::Value],
+    cleaned_targets: u64,
+    reclaimed_bytes: u64,
+    errors: u64,
+    mode: CleanMode,
+    cancelled: bool,
+    volume_free_changes: &[crate::domain::VolumeFreeChange],
+) -> serde_json::Value {
     let dry_run = matches!(mode, CleanMode::DryRun);
     let measured =
         (dry_run || results.iter().all(|r| !r["freed"].is_null())).then_some(reclaimed_bytes);
-    println!(
-        "{}",
-        serde_json::json!({"cleaned_targets":cleaned_targets,"reclaimed_bytes":measured,"errors":errors,
-        "cancelled":cancelled,"dry_run":dry_run,"results":results})
-    );
+    serde_json::json!({"cleaned_targets":cleaned_targets,"reclaimed_bytes":measured,
+    "estimated_bytes": if dry_run { Some(reclaimed_bytes) } else { None },
+    "removed_logical_bytes": if dry_run { None } else { measured },
+    "volume_free_changes": volume_free_changes,
+    "errors":errors,"cancelled":cancelled,"dry_run":dry_run,"results":results})
 }
 
 fn json_escape(s: &str) -> String {
@@ -155,6 +182,10 @@ pub fn print_target_cleaned(
 
     let fmt = tmpl
         .replace("{mode}", mode_label)
+        .replace(
+            "{size_label}",
+            msg::target_size_label(lang, mode == CleanMode::DryRun),
+        )
         .replace("{name}", target_name)
         .replace("{reclaimed}", &format_bytes(reclaimed_bytes))
         .replace("{removed}", &removed_entries.to_string())
@@ -169,6 +200,7 @@ pub fn print_cleaning_finished(
     mode: CleanMode,
     lang: Language,
     cancelled: bool,
+    volume_free_changes: &[crate::domain::VolumeFreeChange],
 ) {
     let tmpl = match mode {
         CleanMode::Execute => msg::cleaning_finished(lang),
@@ -178,9 +210,44 @@ pub fn print_cleaning_finished(
         .replace("{n}", &cleaned_targets.to_string())
         .replace("{size}", &format_bytes(reclaimed_bytes))
         .replace("{errors}", &errors.to_string());
+    let volumes = msg::volume_free_changes(lang, volume_free_changes);
+    let fmt = if volumes.is_empty() {
+        fmt
+    } else {
+        format!("{fmt}\n{volumes}")
+    };
     if cancelled {
         println!("{fmt} ({})", msg::cleaning_cancelled(lang));
     } else {
         println!("{fmt}");
+    }
+}
+
+#[cfg(test)]
+mod finished_json_tests {
+    use super::*;
+
+    #[test]
+    fn execution_separates_logical_size_and_volume_change() {
+        let results = [serde_json::json!({"freed": 10, "removed_logical_bytes": 10})];
+        let change = crate::domain::VolumeFreeChange {
+            volume: "/home".into(),
+            change_bytes: None,
+            settled: Some(true),
+        };
+        let v = cleaning_finished_json(&results, 1, 10, 0, CleanMode::Execute, false, &[change]);
+        assert_eq!(v["removed_logical_bytes"], 10);
+        assert_eq!(v["reclaimed_bytes"], 10, "deprecated alias");
+        assert_eq!(v["estimated_bytes"], serde_json::Value::Null);
+        assert_eq!(
+            v["volume_free_changes"][0]["change_bytes"],
+            serde_json::Value::Null
+        );
+        assert_eq!(v["volume_free_changes"][0]["volume"], "/home");
+
+        let dry = cleaning_finished_json(&results, 1, 99, 0, CleanMode::DryRun, false, &[]);
+        assert_eq!(dry["estimated_bytes"], 99);
+        assert_eq!(dry["removed_logical_bytes"], serde_json::Value::Null);
+        assert_eq!(dry["volume_free_changes"], serde_json::json!([]));
     }
 }

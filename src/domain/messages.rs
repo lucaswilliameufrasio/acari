@@ -33,8 +33,23 @@ pub enum AppEvent {
     },
     CleaningFinished {
         cleaned_targets: u64,
+        /// Execution: logical size of the removed files. Dry run: the estimate.
         reclaimed_bytes: u64,
         errors: u64,
         cancelled: bool,
+        /// Measured free-space change per touched volume (execution only).
+        volume_free_changes: Vec<VolumeFreeChange>,
     },
+}
+
+/// Free-space change of one volume across a cleanup: net of concurrent
+/// activity, `None` when either reading failed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct VolumeFreeChange {
+    /// A path on the volume (the first cleaned location seen on it).
+    pub volume: std::path::PathBuf,
+    pub change_bytes: Option<i128>,
+    /// Whether pending writes were committed before the second reading;
+    /// `None` where that does not apply.
+    pub settled: Option<bool>,
 }
