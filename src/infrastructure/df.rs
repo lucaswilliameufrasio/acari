@@ -89,17 +89,39 @@ pub fn volume_usage(path: &std::path::Path) -> Option<(u64, u64, u64)> {
     }
 }
 
+/// Linux filesystems that release deleted space only at their next
+/// transaction commit; others (ext4, XFS, tmpfs) free it on unlink.
+#[cfg(target_os = "linux")]
+fn releases_space_at_commit(fs_type: i64) -> bool {
+    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+    const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
+    const BCACHEFS_SUPER_MAGIC: i64 = 0xCA45_1A4E;
+    matches!(
+        fs_type,
+        BTRFS_SUPER_MAGIC | ZFS_SUPER_MAGIC | BCACHEFS_SUPER_MAGIC
+    )
+}
+
 /// Commit pending writes of the filesystem holding `path` (Linux `syncfs`)
 /// so space released by a deletion is visible to the next free-space
 /// reading. It only flushes data the kernel would write within seconds
-/// anyway; it never discards anything. Returns `Some(false)` when the
-/// commit outlives `timeout` (it then finishes in the background) and
-/// `None` where it does not apply.
+/// anyway; it never discards anything. It runs only on filesystems that
+/// release space at commit (Btrfs, ZFS, bcachefs): `syncfs` flushes every
+/// pending write of the filesystem and can be slow on a busy disk.
+/// Returns `Some(false)` when the commit outlives `timeout` (it then
+/// finishes in the background) and `None` where it does not apply.
 pub fn settle_volume(path: &std::path::Path, timeout: std::time::Duration) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         let dir = std::fs::File::open(path).ok()?;
+        // SAFETY: `stat` is plain data filled by the kernel for a valid fd.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut stat) } != 0
+            || !releases_space_at_commit(stat.f_type as i64)
+        {
+            return None;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // SAFETY: the descriptor stays open while `dir` lives in this thread.
@@ -122,7 +144,7 @@ pub fn settle_volume(path: &std::path::Path, timeout: std::time::Duration) -> Op
 pub use crate::domain::VolumeFreeChange;
 
 /// Longest wait for a volume to commit a deletion before measuring.
-pub const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Reads each touched volume's free space once before a cleanup and once
 /// after it, so several targets on one volume are not measured against
@@ -305,10 +327,19 @@ mod tracker_tests {
 mod settle_tests {
     #[cfg(target_os = "linux")]
     #[test]
-    fn settle_volume_commits_an_existing_directory() {
+    fn settle_volume_commits_only_copy_on_write_filesystems() {
+        use std::os::fd::AsRawFd;
+        assert!(super::releases_space_at_commit(0x9123_683E), "btrfs");
+        assert!(!super::releases_space_at_commit(0xEF53), "ext4");
+        assert!(!super::releases_space_at_commit(0x0102_1994), "tmpfs");
+        // Wherever the temp dir lives, the answer follows its filesystem.
         let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::open(dir.path()).unwrap();
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) }, 0);
+        let expected = super::releases_space_at_commit(stat.f_type as i64).then_some(true);
         let result = super::settle_volume(dir.path(), std::time::Duration::from_secs(30));
-        assert_eq!(result, Some(true));
+        assert_eq!(result, expected);
         assert_eq!(
             super::settle_volume(
                 &dir.path().join("missing"),
