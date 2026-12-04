@@ -89,17 +89,27 @@ pub fn volume_usage(path: &std::path::Path) -> Option<(u64, u64, u64)> {
     }
 }
 
-/// Linux filesystems that release deleted space only at their next
-/// transaction commit; others (ext4, XFS, tmpfs) free it on unlink.
 #[cfg(target_os = "linux")]
-fn releases_space_at_commit(fs_type: i64) -> bool {
-    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
-    const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
-    const BCACHEFS_SUPER_MAGIC: i64 = 0xCA45_1A4E;
-    matches!(
-        fs_type,
-        BTRFS_SUPER_MAGIC | ZFS_SUPER_MAGIC | BCACHEFS_SUPER_MAGIC
-    )
+fn cow_filesystem_name(fs_type: u32) -> Option<&'static str> {
+    match fs_type {
+        0x9123_683E => Some("btrfs"),
+        0x2FC1_2FC1 => Some("zfs"),
+        0xCA45_1A4E => Some("bcachefs"),
+        _ => None,
+    }
+}
+
+/// CoW filesystems whose deleted space is released at transaction commit.
+#[cfg(target_os = "linux")]
+pub fn cow_filesystem(dir: &std::fs::File) -> Option<&'static str> {
+    use std::os::fd::AsRawFd;
+    let mut stat = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs initializes the output on success; dir owns a valid fd.
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // The magic is 32-bit even if f_type is a signed machine word.
+    cow_filesystem_name(unsafe { stat.assume_init() }.f_type as u32)
 }
 
 /// Commit pending writes of the filesystem holding `path` (Linux `syncfs`)
@@ -115,13 +125,7 @@ pub fn settle_volume(path: &std::path::Path, timeout: std::time::Duration) -> Op
     {
         use std::os::fd::AsRawFd;
         let dir = std::fs::File::open(path).ok()?;
-        // SAFETY: `stat` is plain data filled by the kernel for a valid fd.
-        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut stat) } != 0
-            || !releases_space_at_commit(stat.f_type as i64)
-        {
-            return None;
-        }
+        cow_filesystem(&dir)?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // SAFETY: the descriptor stays open while `dir` lives in this thread.
@@ -329,15 +333,17 @@ mod settle_tests {
     #[test]
     fn settle_volume_commits_only_copy_on_write_filesystems() {
         use std::os::fd::AsRawFd;
-        assert!(super::releases_space_at_commit(0x9123_683E), "btrfs");
-        assert!(!super::releases_space_at_commit(0xEF53), "ext4");
-        assert!(!super::releases_space_at_commit(0x0102_1994), "tmpfs");
+        assert_eq!(super::cow_filesystem_name(0x9123_683E), Some("btrfs"));
+        assert_eq!(super::cow_filesystem_name(0x2FC1_2FC1), Some("zfs"));
+        assert_eq!(super::cow_filesystem_name(0xCA45_1A4E), Some("bcachefs"));
+        assert_eq!(super::cow_filesystem_name(0xEF53), None);
+        assert_eq!(super::cow_filesystem_name(0x0102_1994), None);
         // Wherever the temp dir lives, the answer follows its filesystem.
         let dir = tempfile::tempdir().unwrap();
         let file = std::fs::File::open(dir.path()).unwrap();
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) }, 0);
-        let expected = super::releases_space_at_commit(stat.f_type as i64).then_some(true);
+        let expected = super::cow_filesystem_name(stat.f_type as u32).map(|_| true);
         let result = super::settle_volume(dir.path(), std::time::Duration::from_secs(30));
         assert_eq!(result, expected);
         assert_eq!(

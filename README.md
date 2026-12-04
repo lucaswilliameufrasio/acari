@@ -207,22 +207,30 @@ the size of an inaccessible directory is unknown. `volume_free_change_bytes`
 is an independent before/after observation where available: open files,
 snapshots, hardlinks and concurrent writes can make it differ from `freed`.
 
-`delete_build_dir` reports three different sizes; only the last one is space
-returned to the volume:
+`delete_build_dir` distinguishes preview estimates from the measured change
+in volume free space:
 
 | Field | Mode | Meaning |
 |---|---|---|
 | `allocated_bytes` | both | Space the filesystem reports for the folder's files before deletion (allocated blocks, hard links once). Not a promise: on compressed Btrfs it is the **uncompressed** size, often several times the real gain; deduplication, reflinks, snapshots and open files make the gain smaller too. |
+| `cow` | dry run | On Linux Btrfs, ZFS and bcachefs: `filesystem`, `mapped_bytes`, `shared_bytes`, `encoded_bytes`, and `note`. FIEMAP counts logical extent bytes; shared and encoded ranges may overlap. The object is `null` on other filesystems. Its byte fields are `null` if the map is unavailable or incomplete. |
+| `expected_gain_upper_bound_bytes` | dry run | `allocated_bytes − cow.shared_bytes`, floored at zero, or `null` when unavailable. An estimated upper bound assuming shared references survive the deletion; if every reference is deleted together, it can underestimate the gain. Compression and open files can reduce the gain further. |
+| `snapshots_detected` | dry run | `true` when the probe sees snapshots on the volume, `false` when none are seen in the checked locations, `null` when detection is unavailable or inconclusive. |
+| `snapshots_hint` | dry run | Explains retention when snapshots are detected, or flags an incomplete check on a supported filesystem. Also returned by `disk_status` and `disk_guide` for their reported volume. |
 | `removed_logical_bytes` | execution (`null` in dry run) | Sum of the removed files' lengths. On compressed or deduplicated filesystems it can be far larger than the space recovered. |
 | `volume_free_change_bytes` | execution (`null` in dry run) | Free space of the volume holding the folder after minus before. Net of any concurrent disk activity (can be negative), and `null` (never `0`) when it could not be measured. |
 | `volume_settled` | execution (`null` in dry run) | On Linux, pending writes of that filesystem are committed (`syncfs`, at most 10 s, only on Btrfs, ZFS and bcachefs, which release space at their next commit) before the second reading, so Btrfs shows the space it releases at its next commit. `false`: the commit timed out and the change can be understated. `null`: not applicable on this platform. The commit only writes data the kernel would flush within seconds anyway. |
 
 On Btrfs with compression, `st_blocks` reports the uncompressed size: a
 300 MB compressible file showed 300 MB allocated while the volume spent about
-11 MB on it. Previews (`allocated_bytes`, `estimated_bytes`) therefore
-overstate the gain by the compression ratio, and snapshots (snapper,
-timeshift) keep shared data allocated after deletion. Trust
-`volume_free_change_bytes` for what was recovered.
+11 MB on it. FIEMAP can flag encoded extents, but it does not report their
+compressed size; measuring it on Btrfs requires privileged extent accounting
+(for example, `compsize`). The extent scan stops after two seconds between
+filesystem calls or 50,000 entries and does not extrapolate partial results.
+Snapshot detection checks visible Snapper and Timeshift layouts on Btrfs and
+local Time Machine snapshots on APFS, without listing snapshot contents.
+Hidden stores and other snapshot managers may escape detection.
+Use `volume_free_change_bytes` for the observed free-space change.
 
 The terminal, TUI, desktop and headless `clean` report the same way: per
 target the logical size removed (`removed_logical_bytes` in `--json`, with

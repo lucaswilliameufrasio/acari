@@ -24,7 +24,7 @@ use crate::domain::{AppEvent, CleanTarget};
 use crate::i18n::Language;
 use crate::infrastructure::exec::parse_human_size;
 use crate::infrastructure::explore::{self, ExploreOptions};
-use crate::infrastructure::{cleaner as infra_cleaner, history};
+use crate::infrastructure::{cleaner as infra_cleaner, history, snapshots};
 
 /// Newest protocol revision this server implements.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -36,7 +36,7 @@ const INSTRUCTIONS: &str = "acari explains what fills the user's disk and cleans
 Start with disk_status (instant). For a breakdown use disk_guide: it returns the last saved \
 report when recent; refresh=true rescans the configured roots and can take minutes. \
 Cleanup tools (clean_targets, delete_build_dir) default to dry_run=true: show the user what \
-would be removed and how much space it occupies now (not a promise of free space gained), and only \
+would be removed and the available estimates (not a promise of free space gained), and only \
 call again with dry_run=false after the user explicitly agrees. After a cleanup, report the volume's \
 measured free-space change (volume_free_change_bytes) as the space recovered, never the removed \
 files' logical size. \
@@ -45,6 +45,11 @@ Games, media, downloads and app data are never deleted by acari: relay the findi
 pub struct Server {
     lang: Language,
     runtime: Option<tokio::runtime::Handle>,
+}
+
+struct ActiveRequest {
+    cancel: Arc<AtomicBool>,
+    cancel_on_eof: bool,
 }
 
 impl Server {
@@ -65,7 +70,7 @@ impl Server {
             writeln!(writer, "{response}")?;
             writer.flush()
         };
-        let active = Mutex::new(HashMap::<String, Arc<AtomicBool>>::new());
+        let active = Mutex::new(HashMap::<String, ActiveRequest>::new());
         std::thread::scope(|scope| {
             let (tx, rx) =
                 std::sync::mpsc::sync_channel::<(Value, HashMap<String, Arc<AtomicBool>>)>(1);
@@ -100,35 +105,56 @@ impl Server {
                         .as_array()
                         .map(Vec::as_slice)
                         .unwrap_or_else(|| std::slice::from_ref(&request));
-                    let mut flags = HashMap::new();
+                    let mut pending = HashMap::new();
                     for msg in messages {
                         if msg["method"] == "notifications/cancelled"
                             && let Some(id) = msg.pointer("/params/requestId")
-                            && let Some(flag) = active.lock().unwrap().get(&id.to_string())
+                            && let Some(request) = active.lock().unwrap().get(&id.to_string())
                         {
-                            flag.store(true, Ordering::Relaxed);
+                            request.cancel.store(true, Ordering::Relaxed);
                         }
-                        if msg["method"] == "tools/call"
-                            && matches!(
-                                msg.pointer("/params/name").and_then(Value::as_str),
-                                Some("disk_guide" | "largest_paths")
-                            )
-                            && let Some(id) = msg.get("id")
-                        {
-                            flags.insert(id.to_string(), Arc::new(AtomicBool::new(false)));
+                        if msg["method"] != "tools/call" {
+                            continue;
+                        }
+                        let cancel_on_eof =
+                            match msg.pointer("/params/name").and_then(Value::as_str) {
+                                Some("disk_guide" | "largest_paths") => Some(true),
+                                Some("delete_build_dir")
+                                    if msg
+                                        .pointer("/params/arguments/dry_run")
+                                        .and_then(Value::as_bool)
+                                        != Some(false) =>
+                                {
+                                    // A one-shot client can close stdin and still read its preview.
+                                    Some(false)
+                                }
+                                _ => None,
+                            };
+                        if let (Some(cancel_on_eof), Some(id)) = (cancel_on_eof, msg.get("id")) {
+                            pending.insert(
+                                id.to_string(),
+                                ActiveRequest {
+                                    cancel: Arc::default(),
+                                    cancel_on_eof,
+                                },
+                            );
                         }
                     }
-                    if flags.is_empty() {
-                        if let Some(response) = self.handle_request(request, &flags) {
+                    if pending.is_empty() {
+                        if let Some(response) = self.handle_request(request, &HashMap::new()) {
                             respond(response)?;
                         }
                         continue;
                     }
                     let mut registered = active.lock().unwrap();
-                    if flags.keys().all(|k| !registered.contains_key(k))
-                        && tx.try_send((request.clone(), flags.clone())).is_ok()
+                    let flags = pending
+                        .iter()
+                        .map(|(id, request)| (id.clone(), request.cancel.clone()))
+                        .collect();
+                    if pending.keys().all(|k| !registered.contains_key(k))
+                        && tx.try_send((request.clone(), flags)).is_ok()
                     {
-                        registered.extend(flags);
+                        registered.extend(pending);
                     } else {
                         drop(registered);
                         let mut errors: Vec<_> = messages
@@ -145,8 +171,10 @@ impl Server {
                 }
                 Ok(())
             })();
-            for flag in active.lock().unwrap().values() {
-                flag.store(true, Ordering::Relaxed);
+            for request in active.lock().unwrap().values() {
+                if request.cancel_on_eof || read_result.is_err() {
+                    request.cancel.store(true, Ordering::Relaxed);
+                }
             }
             drop(tx);
             read_result?;
@@ -230,7 +258,7 @@ impl Server {
             "list_targets" => Ok(list_targets()),
             "scan_targets" => self.scan_targets(&args),
             "clean_targets" => self.clean_targets(&args),
-            "delete_build_dir" => delete_build_dir(&args),
+            "delete_build_dir" => delete_build_dir(&args, cancel),
             "cleanup_history" => Ok(cleanup_history(&args)),
             "maintenance" => maintenance(&args),
             _ => Err(format!("unknown tool: {name}")),
@@ -253,6 +281,7 @@ impl Server {
         let mut value = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         value["summary"] = json!(check::headline(&result, self.lang));
         value["thresholds"] = serde_json::to_value(cfg.alerts).unwrap_or_default();
+        add_snapshot_hint(&mut value, snapshots::status(&result.path));
         Ok(value)
     }
 
@@ -308,9 +337,15 @@ impl Server {
         };
         let age = guide::report_age_days(&report);
         let report = compact_report(report, category, self.lang);
+        let snapshot_status = report
+            .volume
+            .as_ref()
+            .map(|volume| snapshots::status(&volume.path))
+            .unwrap_or_default();
         let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
         value["source"] = json!(source);
         value["age_days"] = json!(age);
+        add_snapshot_hint(&mut value, snapshot_status);
         Ok(value)
     }
 
@@ -721,7 +756,12 @@ fn validate_build_dir(path: &Path) -> Result<(PathBuf, BuildKind), String> {
     Ok((path, kind))
 }
 
-fn delete_build_dir(args: &Value) -> Result<Value, String> {
+fn add_snapshot_hint(value: &mut Value, status: snapshots::SnapshotStatus) {
+    value["snapshots_detected"] = json!(status.snapshots_detected);
+    value["snapshots_hint"] = json!(status.snapshots_hint);
+}
+
+fn delete_build_dir(args: &Value, cancel: Arc<AtomicBool>) -> Result<Value, String> {
     if let Some(paths) = args.get("paths") {
         if args.get("path").is_some() {
             return Err("pass either `path` or `paths`, not both".into());
@@ -733,6 +773,7 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
         return delete_build_dirs_with(
             paths,
             dry_run,
+            &cancel,
             BatchEffects {
                 volumes: crate::infrastructure::df::VolumeTracker::system(),
                 record: history::record_path_cleanup,
@@ -742,6 +783,7 @@ fn delete_build_dir(args: &Value) -> Result<Value, String> {
     }
     delete_build_dir_with(
         args,
+        cancel,
         VolumeProbe {
             free: |volume: &Path| {
                 crate::infrastructure::df::volume_usage(volume).map(|(_, _, free)| free)
@@ -770,6 +812,47 @@ hard links counted once. It is not a promise of how much free space the volume w
 Btrfs it is the uncompressed size (measured: a 300 MB compressible file reported 300 MB and used about \
 11 MB), and deduplication, reflinks, snapshots and files held open by running programs make the gain smaller too.";
 
+#[cfg(target_os = "linux")]
+fn cow_preview(
+    path: &Path,
+    allocated_bytes: u64,
+    allocation_complete: bool,
+    cancel: &AtomicBool,
+) -> Option<(Value, Option<u64>)> {
+    use crate::infrastructure::{df, extents};
+
+    let dir = extents::open_directory(path).ok()?;
+    let filesystem = df::cow_filesystem(&dir)?;
+    let totals = if allocation_complete {
+        extents::measure_directory(dir, cancel)
+    } else {
+        None
+    };
+    let note = if totals.is_some() {
+        "FIEMAP reports logical extent lengths; encoded_bytes is not compressed size. \
+         Measuring compressed size on Btrfs requires privileged extent accounting. \
+         The estimated upper bound assumes shared references survive deletion; \
+         it can be too low if all copies of a shared extent are inside the folder. \
+         Compression can further reduce the gain."
+    } else {
+        "FIEMAP did not return a complete map (unsupported, inaccessible, pending writeback, \
+         or scan budget exceeded). Measuring compressed size on Btrfs requires privileged extent accounting."
+    };
+    let bound = totals
+        .as_ref()
+        .map(|t| allocated_bytes.saturating_sub(t.shared_bytes));
+    Some((
+        json!({
+            "filesystem": filesystem,
+            "mapped_bytes": totals.as_ref().map(|t| t.mapped_bytes),
+            "shared_bytes": totals.as_ref().map(|t| t.shared_bytes),
+            "encoded_bytes": totals.as_ref().map(|t| t.encoded_bytes),
+            "note": note,
+        }),
+        bound,
+    ))
+}
+
 const BUILD_DIR_EXECUTION_NOTE: &str = "removed_logical_bytes is the sum of the removed files' sizes, \
 not the space returned to the volume. volume_free_change_bytes is the change in free space of the volume \
 holding the folder, measured before and after: it is net of any concurrent disk activity and null when \
@@ -783,6 +866,7 @@ release space at their next commit; null: not applicable (dry run, another platf
 /// history untouched.
 fn delete_build_dir_with(
     args: &Value,
+    cancel: Arc<AtomicBool>,
     probe: VolumeProbe<impl FnMut(&Path) -> Option<u64>, impl FnOnce(&Path) -> Option<bool>>,
     record: impl FnOnce(PathBuf, u64, Option<i128>),
 ) -> Result<Value, String> {
@@ -795,7 +879,7 @@ fn delete_build_dir_with(
         .and_then(Value::as_str)
         .ok_or("pass `path` (a project_builds finding from disk_guide) or `paths`")?;
     let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
-    let prepared = prepare_build_dir(raw, dry_run)?;
+    let prepared = prepare_build_dir(raw, dry_run, &cancel)?;
     // validate_build_dir guarantees a parent; it stays on the same volume
     // after the folder itself is gone.
     let volume = prepared
@@ -818,7 +902,7 @@ fn delete_build_dir_with(
             volume_free_change_bytes,
         );
     }
-    Ok(json!({
+    let mut value = json!({
         "dry_run": dry_run,
         "path": prepared.path,
         "kind": prepared.kind,
@@ -836,7 +920,41 @@ fn delete_build_dir_with(
         "failed_bytes": failures.failed_bytes,
         "failed_paths_total": failures.failed_paths_total(),
         "failed_paths_truncated": failures.failed_paths_truncated(),
-    }))
+    });
+    if dry_run {
+        add_preview_estimates(&mut value, &prepared, &cancel)?;
+    }
+    Ok(value)
+}
+
+/// Dry-run estimates beyond allocated_bytes: copy-on-write extents (Linux
+/// Btrfs, ZFS, bcachefs) and snapshots that keep shared data allocated.
+fn add_preview_estimates(
+    value: &mut Value,
+    prepared: &PreparedBuildDir,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let (cow, bound) = cow_preview(
+        &prepared.path,
+        prepared.allocated_bytes,
+        prepared.scan_complete,
+        cancel,
+    )
+    .unwrap_or((Value::Null, None));
+    #[cfg(not(target_os = "linux"))]
+    let (cow, bound) = {
+        // Extent maps (FIEMAP) are Linux-only.
+        let _ = prepared.scan_complete;
+        (Value::Null, None::<u64>)
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("scan cancelled".into());
+    }
+    value["cow"] = cow;
+    value["expected_gain_upper_bound_bytes"] = json!(bound);
+    add_snapshot_hint(value, snapshots::status(&prepared.path));
+    Ok(())
 }
 
 /// A validated build folder, measured and ready to remove.
@@ -846,20 +964,31 @@ struct PreparedBuildDir {
     unmeasured_paths: Value,
     /// Allocated blocks, not file lengths.
     allocated_bytes: u64,
+    /// Every entry was measured.
+    scan_complete: bool,
     target: CleanTarget,
 }
 
-fn prepare_build_dir(raw: &str, dry_run: bool) -> Result<PreparedBuildDir, String> {
+fn prepare_build_dir(
+    raw: &str,
+    dry_run: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PreparedBuildDir, String> {
     let (path, kind) = validate_build_dir(&crate::domain::expand_tilde(raw))?;
-    let data = explore::explore(
+    let data = explore::explore_cancellable(
         std::slice::from_ref(&path),
         ExploreOptions {
             big_file_min: u64::MAX,
             keep_dir_min: 0,
             io_priority: crate::config::target_config::IoPriority::Normal,
         },
+        cancel.clone(),
         |_| {},
     );
+    if cancel.load(Ordering::Relaxed) {
+        return Err("scan cancelled".into());
+    }
+    // explore measures allocated blocks, not file lengths.
     let allocated_bytes = data.dirs.get(&path).map_or(0, |s| s.bytes);
     if !dry_run && data.errors != 0 {
         return Err("refusing deletion after an incomplete build directory scan".into());
@@ -879,6 +1008,7 @@ fn prepare_build_dir(raw: &str, dry_run: bool) -> Result<PreparedBuildDir, Strin
         kind,
         unmeasured_paths: json!(data.unmeasured_paths),
         allocated_bytes,
+        scan_complete: data.errors == 0,
         target,
     })
 }
@@ -922,6 +1052,7 @@ struct BatchEffects<F, S, R, A> {
 fn delete_build_dirs_with<F, S, R, A>(
     raws: &[Value],
     dry_run: bool,
+    cancel: &Arc<AtomicBool>,
     effects: BatchEffects<F, S, R, A>,
 ) -> Result<Value, String>
 where
@@ -950,7 +1081,7 @@ where
             refused.push(json!({ "path": raw, "reason": "not a string" }));
             continue;
         };
-        match prepare_build_dir(raw, dry_run) {
+        match prepare_build_dir(raw, dry_run, cancel) {
             Ok(dir) => {
                 if let Some(other) = prepared
                     .iter()
@@ -984,7 +1115,7 @@ where
             // Per-folder volume changes cannot be told apart within a batch.
             record(dir.path.clone(), r.reclaimed_bytes, None);
         }
-        results.push(json!({
+        let mut result = json!({
             "path": dir.path,
             "kind": dir.kind,
             "unmeasured_paths": dir.unmeasured_paths,
@@ -996,7 +1127,11 @@ where
             "failed_bytes": failures.failed_bytes,
             "failed_paths_total": failures.failed_paths_total(),
             "failed_paths_truncated": failures.failed_paths_truncated(),
-        }));
+        });
+        if dry_run {
+            add_preview_estimates(&mut result, dir, cancel)?;
+        }
+        results.push(result);
     }
     let volume_free_changes = if dry_run {
         Vec::new()
@@ -1053,14 +1188,14 @@ fn tool_definitions() -> Value {
         {
             "name": "disk_status",
             "title": "Disk status",
-            "description": "Instant disk health: free space, alert level against the user's thresholds, and highlights from the last saved report. Call this first.",
+            "description": "Disk health: free space, alert level, highlights from the last saved report, and a snapshot retention hint when snapshots are detected on the volume. Call this first.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
         {
             "name": "disk_guide",
             "title": "Explain disk usage",
-            "description": "Where the disk space went: findings by category (games, media, downloads, project builds, caches, toolchains, containers, VMs, large files, other folders) with risk, hint and suggested command, plus totals and next steps. Returns the saved report when younger than max_age_days; refresh=true rescans the home folder (can take minutes).",
+            "description": "Where the disk space went: findings by category (games, media, downloads, project builds, caches, toolchains, containers, VMs, large files, other folders) with risk, hint and suggested command, plus totals, next steps and a live snapshot retention hint when detected on the report volume. Returns the saved report when younger than max_age_days; refresh=true rescans the home folder (can take minutes).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1123,7 +1258,7 @@ fn tool_definitions() -> Value {
         {
             "name": "delete_build_dir",
             "title": "Delete a project build folder",
-            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees. allocated_bytes is the space the filesystem reports for the folder (not a promise of free space gained; on compressed Btrfs it is the uncompressed size and can be several times the real gain). After deletion, removed_logical_bytes is the sum of the removed files' sizes and volume_free_change_bytes the measured change in the volume's free space (net of concurrent activity, null when not measured): report the latter as space recovered. bytes and freed are deprecated aliases of allocated_bytes and removed_logical_bytes. With paths (up to 50 folders), invalid or overlapping folders are listed in refused and the rest proceed; results hold per-folder allocated_bytes and removed_logical_bytes, and volume_free_changes the measured change of each volume across the batch.",
+            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees. allocated_bytes is the filesystem's reported allocation (on compressed Btrfs the uncompressed size, often several times the real gain). In dry run, cow reports shared and encoded logical extent bytes on Linux Btrfs, ZFS or bcachefs when FIEMAP is available (null on other filesystems). expected_gain_upper_bound_bytes is allocated_bytes minus shared_bytes when measured, assuming shared references survive; compression can lower the gain. snapshots_detected is true, false (none seen) or null (unknown). After deletion, report volume_free_change_bytes (net volume free-space change, null when unmeasured) as space recovered. removed_logical_bytes counts the removed files' lengths. bytes and freed are deprecated aliases. With paths (up to 50 folders), invalid or overlapping folders are listed in refused and the rest proceed; each result carries the same per-folder fields, and volume_free_changes the measured change of each volume across the batch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1279,7 +1414,18 @@ mod tests {
         fs::write(project.join("node_modules/x/i.js"), vec![1u8; 10_000]).unwrap();
         let target = project.join("node_modules");
 
-        let dry = delete_build_dir(&json!({ "path": target })).unwrap();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "delete_build_dir", "arguments": { "path": target } },
+        });
+        let mut output = Vec::new();
+        Server::new(Language::English)
+            .serve(request.to_string().as_bytes(), &mut output)
+            .unwrap();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        let dry = &response["result"]["structuredContent"];
         assert_eq!(dry["dry_run"], true);
         assert!(target.exists());
         assert!(dry["allocated_bytes"].as_u64().unwrap() >= 10_000);
@@ -1287,6 +1433,18 @@ mod tests {
         assert_eq!(dry["removed_logical_bytes"], Value::Null);
         assert_eq!(dry["volume_free_change_bytes"], Value::Null);
         assert_eq!(dry["volume_settled"], Value::Null);
+        assert!(dry.get("cow").is_some());
+        assert!(dry.get("expected_gain_upper_bound_bytes").is_some());
+        assert!(dry.get("snapshots_detected").is_some());
+        if let Some(shared) = dry["cow"]["shared_bytes"].as_u64() {
+            let allocated = dry["allocated_bytes"].as_u64().unwrap();
+            assert_eq!(
+                dry["expected_gain_upper_bound_bytes"],
+                allocated.saturating_sub(shared)
+            );
+        } else {
+            assert_eq!(dry["expected_gain_upper_bound_bytes"], Value::Null);
+        }
         assert_eq!(
             dry["freed"], 0,
             "deprecated alias keeps its v1.0.1 dry-run value"
@@ -1324,6 +1482,7 @@ mod tests {
 
         let dry = delete_build_dir_with(
             &json!({ "path": target }),
+            Arc::default(),
             VolumeProbe {
                 free: |_: &Path| -> Option<u64> { panic!("a dry run must not measure the volume") },
                 settle: |_: &Path| -> Option<bool> { panic!("a dry run must not sync the volume") },
@@ -1343,6 +1502,7 @@ mod tests {
         let mut recorded = None;
         let done = delete_build_dir_with(
             &json!({ "path": target, "dry_run": false }),
+            Arc::default(),
             VolumeProbe {
                 free: |volume: &Path| {
                     volumes.push(volume.to_owned());
@@ -1360,6 +1520,8 @@ mod tests {
         assert!(logical > done["allocated_bytes"].as_u64().unwrap());
         assert_eq!(done["volume_free_change_bytes"], 250_000);
         assert_eq!(done["volume_settled"], true);
+        assert!(done.get("cow").is_none());
+        assert!(done.get("expected_gain_upper_bound_bytes").is_none());
         assert_eq!(
             done["freed"], logical,
             "deprecated alias of removed_logical_bytes"
@@ -1381,6 +1543,7 @@ mod tests {
             let mut readings = readings.into_iter();
             let done = delete_build_dir_with(
                 &json!({ "path": target, "dry_run": false }),
+                Arc::default(),
                 VolumeProbe {
                     free: |_: &Path| readings.next().flatten(),
                     settle: |_: &Path| Some(false),
@@ -1400,6 +1563,7 @@ mod tests {
         let mut readings = [900_u64, 400].into_iter();
         let done = delete_build_dir_with(
             &json!({ "path": target, "dry_run": false }),
+            Arc::default(),
             VolumeProbe {
                 free: |_: &Path| readings.next(),
                 settle: |_: &Path| None,
@@ -1423,6 +1587,7 @@ mod tests {
         let dry = delete_build_dirs_with(
             paths.as_array().unwrap(),
             true,
+            &Arc::default(),
             BatchEffects {
                 volumes: VolumeTracker::new(
                     |_: &Path| -> Option<u64> { panic!("a dry run must not measure") },
@@ -1436,6 +1601,11 @@ mod tests {
         assert_eq!(dry["results"].as_array().unwrap().len(), 2, "{dry}");
         assert_eq!(dry["refused"].as_array().unwrap().len(), 2, "{dry}");
         assert_eq!(dry["total_removed_logical_bytes"], Value::Null);
+        for result in dry["results"].as_array().unwrap() {
+            assert!(result.get("cow").is_some(), "{result}");
+            assert!(result.get("expected_gain_upper_bound_bytes").is_some());
+            assert!(result.get("snapshots_detected").is_some());
+        }
         assert_eq!(dry["volume_free_changes"], json!([]));
         assert!(first.exists() && second.exists());
 
@@ -1446,6 +1616,7 @@ mod tests {
         let done = delete_build_dirs_with(
             json!([first, second]).as_array().unwrap(),
             false,
+            &Arc::default(),
             BatchEffects {
                 volumes: VolumeTracker::new(
                     |_: &Path| {
@@ -1477,13 +1648,13 @@ mod tests {
 
     #[test]
     fn delete_build_dir_rejects_path_with_paths_and_oversized_batches() {
-        let both = delete_build_dir(&json!({ "path": "/x", "paths": ["/y"] }));
+        let both = delete_build_dir(&json!({ "path": "/x", "paths": ["/y"] }), Arc::default());
         assert!(both.unwrap_err().contains("not both"));
         let many = vec![json!("/nope"); BUILD_DIR_BATCH_LIMIT + 1];
-        let too_many = delete_build_dir(&json!({ "paths": many }));
+        let too_many = delete_build_dir(&json!({ "paths": many }), Arc::default());
         assert!(too_many.unwrap_err().contains("at most"));
         assert!(
-            delete_build_dir(&json!({ "paths": [] }))
+            delete_build_dir(&json!({ "paths": [] }), Arc::default())
                 .unwrap_err()
                 .contains("empty")
         );
