@@ -212,7 +212,7 @@ returned to the volume:
 
 | Field | Mode | Meaning |
 |---|---|---|
-| `allocated_bytes` | both | Space the folder's files occupy on disk before deletion (allocated blocks, hard links once). Not a promise: compression, deduplication, reflinks, snapshots and open files can make the gain smaller. |
+| `allocated_bytes` | both | Space the filesystem reports for the folder's files before deletion (allocated blocks, hard links once). Not a promise: on compressed Btrfs it is the **uncompressed** size, often several times the real gain; deduplication, reflinks, snapshots and open files make the gain smaller too. |
 | `removed_logical_bytes` | execution (`null` in dry run) | Sum of the removed files' lengths. On compressed or deduplicated filesystems it can be far larger than the space recovered. |
 | `volume_free_change_bytes` | execution (`null` in dry run) | Free space of the volume holding the folder after minus before. Net of any concurrent disk activity (can be negative), and `null` (never `0`) when it could not be measured. |
 | `volume_settled` | execution (`null` in dry run) | On Linux, pending writes of that filesystem are committed (`syncfs`, at most 10 s, only on Btrfs, ZFS and bcachefs, which release space at their next commit) before the second reading, so Btrfs shows the space it releases at its next commit. `false`: the commit timed out and the change can be understated. `null`: not applicable on this platform. The commit only writes data the kernel would flush within seconds anyway. |
@@ -231,6 +231,9 @@ each touched volume measured once before and once after (with the same
 bounded commit on Linux). History `Clean completed` lines write
 `removed_logical_bytes=` and `volume_free_changes=[path:change]` instead of
 `reclaimed=`.
+
+All deprecated fields and their replacements are listed in
+[docs/deprecations.md](docs/deprecations.md).
 
 Migration from v1.0.1: `bytes` and `freed` are kept as deprecated aliases of
 `allocated_bytes` and `removed_logical_bytes` (`freed` stays `0` in a dry run)

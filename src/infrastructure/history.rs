@@ -128,6 +128,128 @@ pub fn clean_completed_line(
     )
 }
 
+/// One history line, parsed. Every size is the logical size of removed
+/// files; only `volume_free_change*` fields measure recovered space.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryEvent {
+    /// A cleanup run (terminal, TUI, desktop, headless or MCP).
+    CleanCompleted {
+        /// Local time as written in the log.
+        at: String,
+        /// `mcp` for the MCP server; `None` for the other surfaces.
+        source: Option<String>,
+        targets: Option<u64>,
+        /// `None` when the run could not measure it (`unmeasured`).
+        removed_logical_bytes: Option<u64>,
+        /// Per volume; empty for lines written before v1.0.2.
+        volume_free_changes: Vec<VolumeChangeEntry>,
+        errors: Option<u64>,
+    },
+    /// One removed folder (`path-cleanup` JSON, or the legacy MCP line).
+    PathCleanup {
+        /// Seconds since the Unix epoch.
+        at: u64,
+        path: PathBuf,
+        removed_logical_bytes: u64,
+        volume_free_change_bytes: Option<i128>,
+        repository: Option<PathBuf>,
+    },
+    /// Any other line, kept verbatim.
+    Other { line: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct VolumeChangeEntry {
+    pub volume: PathBuf,
+    pub change_bytes: Option<i128>,
+}
+
+/// Parse one history line; unknown formats become [`HistoryEvent::Other`].
+pub fn parse_entry(line: &str) -> HistoryEvent {
+    if let Some(json) = line.strip_prefix("path-cleanup ")
+        && let Ok(e) = serde_json::from_str::<PathCleanup>(json)
+    {
+        return HistoryEvent::PathCleanup {
+            at: e.at,
+            path: e.path,
+            removed_logical_bytes: e.removed_logical_bytes,
+            volume_free_change_bytes: e.volume_free_change_bytes,
+            repository: e.repository,
+        };
+    }
+    let other = || HistoryEvent::Other {
+        line: line.to_owned(),
+    };
+    let mut parts = line.splitn(3, " | ");
+    let (Some(stamp), Some(kind), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return other();
+    };
+    if kind == "Build folder deleted (mcp)" {
+        let Some((path, bytes)) = rest
+            .strip_prefix("path=")
+            .and_then(|r| r.rsplit_once(" reclaimed="))
+        else {
+            return other();
+        };
+        let (Ok(bytes), Ok(at)) = (
+            bytes.parse::<u64>(),
+            crate::infrastructure::timestamps::legacy_utc_seconds(stamp),
+        ) else {
+            return other();
+        };
+        return HistoryEvent::PathCleanup {
+            at,
+            path: PathBuf::from(path),
+            removed_logical_bytes: bytes,
+            volume_free_change_bytes: None,
+            repository: None,
+        };
+    }
+    let Some(source) = kind.strip_prefix("Clean completed") else {
+        return other();
+    };
+    let source = source
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::to_owned);
+    let (rest, volume_free_changes) = match rest.split_once(" volume_free_changes=[") {
+        Some((head, tail)) => {
+            let Some((list, after)) = tail.rsplit_once(']') else {
+                return other();
+            };
+            let changes = list
+                .split(',')
+                .filter(|item| !item.is_empty())
+                .filter_map(|item| {
+                    let (volume, change) = item.rsplit_once(':')?;
+                    Some(VolumeChangeEntry {
+                        volume: PathBuf::from(volume),
+                        change_bytes: change.parse().ok(),
+                    })
+                })
+                .collect();
+            (format!("{head}{after}"), changes)
+        }
+        None => (rest.to_owned(), Vec::new()),
+    };
+    let field = |name: &str| {
+        rest.split_whitespace()
+            .find_map(|token| token.strip_prefix(name)?.strip_prefix('='))
+    };
+    HistoryEvent::CleanCompleted {
+        at: stamp.to_owned(),
+        source,
+        targets: field("targets").and_then(|v| v.parse().ok()),
+        removed_logical_bytes: field("removed_logical_bytes")
+            .or_else(|| field("reclaimed"))
+            .and_then(|v| v.parse().ok()),
+        volume_free_changes,
+        errors: field("errors").and_then(|v| v.parse().ok()),
+    }
+}
+
 /// Read all history log entries (most recent last), or an empty vec if none.
 pub fn read_entries() -> Vec<String> {
     read_entries_at(&history_path())
@@ -197,6 +319,102 @@ mod tests {
         assert_eq!(line["removed_logical_bytes"], 7);
         assert_eq!(line["volume_free_change_bytes"], -3);
         assert!(line.get("bytes").is_none());
+    }
+
+    #[test]
+    fn parses_every_history_format() {
+        let legacy =
+            parse_entry("2026-01-01 00:00:00 | Clean completed | targets=1 reclaimed=100 errors=0");
+        assert_eq!(
+            legacy,
+            HistoryEvent::CleanCompleted {
+                at: "2026-01-01 00:00:00".into(),
+                source: None,
+                targets: Some(1),
+                removed_logical_bytes: Some(100),
+                volume_free_changes: vec![],
+                errors: Some(0),
+            }
+        );
+        let current = parse_entry(
+            "2026-12-03 10:00:00 | Clean completed (mcp) | targets=2 removed_logical_bytes=unmeasured volume_free_changes=[/home/me:-5,/tmp/a b:unmeasured] errors=1",
+        );
+        assert_eq!(
+            current,
+            HistoryEvent::CleanCompleted {
+                at: "2026-12-03 10:00:00".into(),
+                source: Some("mcp".into()),
+                targets: Some(2),
+                removed_logical_bytes: None,
+                volume_free_changes: vec![
+                    VolumeChangeEntry {
+                        volume: "/home/me".into(),
+                        change_bytes: Some(-5)
+                    },
+                    VolumeChangeEntry {
+                        volume: "/tmp/a b".into(),
+                        change_bytes: None
+                    },
+                ],
+                errors: Some(1),
+            }
+        );
+        let path = parse_entry(
+            r#"path-cleanup {"path":"/r/target","removed_logical_bytes":9,"volume_free_change_bytes":4,"at":7,"repository":null}"#,
+        );
+        assert!(matches!(
+            path,
+            HistoryEvent::PathCleanup {
+                removed_logical_bytes: 9,
+                volume_free_change_bytes: Some(4),
+                at: 7,
+                ..
+            }
+        ));
+        let old_mcp = parse_entry(
+            "2026-11-01 08:00:00 | Build folder deleted (mcp) | path=/repo/target reclaimed=99",
+        );
+        assert!(matches!(
+            old_mcp,
+            HistoryEvent::PathCleanup {
+                removed_logical_bytes: 99,
+                volume_free_change_bytes: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            parse_entry("something else"),
+            HistoryEvent::Other {
+                line: "something else".into()
+            }
+        );
+    }
+
+    #[test]
+    fn clean_completed_line_round_trips() {
+        let line = clean_completed_line(
+            "mcp",
+            3,
+            42,
+            &[crate::domain::VolumeFreeChange {
+                volume: "/home".into(),
+                change_bytes: Some(10),
+                settled: Some(true),
+            }],
+            0,
+        );
+        let HistoryEvent::CleanCompleted {
+            source,
+            removed_logical_bytes,
+            volume_free_changes,
+            ..
+        } = parse_entry(&line)
+        else {
+            panic!("{line}");
+        };
+        assert_eq!(source.as_deref(), Some("mcp"));
+        assert_eq!(removed_logical_bytes, Some(42));
+        assert_eq!(volume_free_changes[0].change_bytes, Some(10));
     }
 
     #[test]

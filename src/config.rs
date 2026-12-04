@@ -175,6 +175,9 @@ pub enum Commands {
         /// Remove the history log after showing it
         #[arg(long)]
         clear: bool,
+        /// Print parsed entries as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Show a disk usage overview
     Df {

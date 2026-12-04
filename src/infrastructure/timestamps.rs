@@ -5,13 +5,13 @@ use anyhow::{Context, Result};
 use jiff::{Timestamp, civil::DateTime, tz::Offset};
 
 /// Whole seconds since the Unix epoch of an RFC 3339 timestamp with offset.
-pub(super) fn rfc3339_seconds(input: &str) -> Result<u64> {
+pub fn rfc3339_seconds(input: &str) -> Result<u64> {
     let timestamp: Timestamp = input.parse().context("invalid RFC 3339 timestamp")?;
     u64::try_from(timestamp.as_second()).context("timestamp before the Unix epoch")
 }
 
 /// Whole seconds since the Unix epoch of a history stamp, read as UTC.
-pub(super) fn legacy_utc_seconds(input: &str) -> Result<u64> {
+pub fn legacy_utc_seconds(input: &str) -> Result<u64> {
     let civil =
         DateTime::strptime("%Y-%m-%d %H:%M:%S", input).context("invalid history timestamp")?;
     let timestamp = Offset::UTC.to_timestamp(civil)?;

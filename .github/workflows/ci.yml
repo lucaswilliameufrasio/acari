@@ -138,10 +138,10 @@ jobs:
         shell: bash
         run: |
           branch="$BRANCH_NAME"
-            if [[ "$branch" =~ ^(feature|bugfix)/(issue-[0-9]+[-_a-zA-Z0-9]+|[-_a-zA-Z0-9]+)$ ]] || [[ "$branch" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            if [[ "$branch" =~ ^(feature|bugfix|chore)/(issue-[0-9]+[-_a-zA-Z0-9]+|[-_a-zA-Z0-9]+)$ ]] || [[ "$branch" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
             echo "Branch name '$branch' OK"
           else
-            echo "::error title=Branch name::Branch '$branch' does not match pattern: <feature|bugfix>/[issue-<number>-]<description>"
+            echo "::error title=Branch name::Branch '$branch' does not match pattern: <feature|bugfix|chore>/[issue-<number>-]<description>"
             exit 1
           fi
 

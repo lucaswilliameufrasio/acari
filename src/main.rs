@@ -99,16 +99,22 @@ fn collect_project_targets(
     discovered
 }
 
-fn run_history(clear: bool, lang: Language) {
+fn run_history(clear: bool, json: bool, lang: Language) {
     use acari::infrastructure::history;
 
     let entries = history::read_entries();
-    if entries.is_empty() {
+    let events: Vec<history::HistoryEvent> = entries
+        .iter()
+        .map(|line| history::parse_entry(line))
+        .collect();
+    if json {
+        println!("{}", serde_json::json!({ "events": events }));
+    } else if entries.is_empty() {
         println!("{}", msg::history_empty(lang));
     } else {
         println!("{}", msg::history_header(lang));
-        for entry in &entries {
-            println!("  {entry}");
+        for event in &events {
+            println!("  {}", msg::history_event(lang, event));
         }
     }
 
@@ -519,8 +525,8 @@ async fn main() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            Commands::History { clear } => {
-                run_history(*clear, lang);
+            Commands::History { clear, json } => {
+                run_history(*clear, *json, lang);
                 return Ok(());
             }
             Commands::Df { breakdown } => {
