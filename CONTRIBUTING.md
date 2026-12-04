@@ -79,7 +79,7 @@ All branches (except `main` and release branches) must follow this pattern:
 
 | Part | Allowed values |
 |------|---------------|
-| `type` | `feature`, `bugfix` |
+| `type` | `feature`, `bugfix`, `chore` (dependencies, tooling, CI, docs) |
 | `number` | Issue number from GitHub Issues (optional for quick tasks) |
 | `description` | Lowercase, kebab-case, brief |
 
@@ -90,6 +90,7 @@ feature/issue-42-add-exclude-flag    # linked to an issue
 bugfix/issue-7-fix-path-traversal    # linked to an issue
 feature/add-docker-support           # quick task, no issue
 bugfix/fix-empty-config-crash        # quick fix, no issue
+chore/upgrade-stack                  # maintenance, no product change
 ```
 
 Creating an issue first is recommended for complex features or bugs that need discussion.

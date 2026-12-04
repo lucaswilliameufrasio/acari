@@ -716,7 +716,16 @@ fn history_shows_entries_and_clear_removes() {
         .arg("history")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Clean completed"));
+        .stdout(predicate::str::contains("100 B removed (logical size)"));
+
+    let output = cmd()
+        .env("ACARI_DATA_HOME", temp.path())
+        .args(["history", "--json"])
+        .output()
+        .expect("history --json");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(json["events"][0]["kind"], "clean_completed");
+    assert_eq!(json["events"][0]["removed_logical_bytes"], 100);
 
     cmd()
         .env("ACARI_DATA_HOME", temp.path())

@@ -471,8 +471,12 @@ impl Server {
                 );
             }
             errors_total = errors_total.saturating_add(r.errors);
+            let removed_logical_bytes =
+                (!dry_run && s.target.has_measured_cleanup()).then_some(r.reclaimed_bytes);
             results.push(json!({
                 "target": s.target.name,
+                "estimated_logical_bytes": s.bytes,
+                "removed_logical_bytes": removed_logical_bytes,
                 "estimated_bytes": s.bytes,
                 "removed_entries": r.removed_entries,
                 "volume_free_change_bytes": volume_free_change_bytes,
@@ -507,6 +511,8 @@ impl Server {
         Ok(json!({
             "dry_run": dry_run,
             "results": results,
+            "total_estimated_logical_bytes": dry_run.then(|| scanned.iter().map(|s| s.bytes).sum::<u64>()),
+            "total_removed_logical_bytes": if dry_run { None } else { scanned.iter().all(|s| s.target.has_measured_cleanup()).then_some(reclaimed_total) },
             "total_bytes": if dry_run { Some(scanned.iter().map(|s| s.bytes).sum::<u64>()) } else { scanned.iter().all(|s|s.target.has_measured_cleanup()).then_some(reclaimed_total) },
             "refused": refused,
             "unknown": unknown,
@@ -741,9 +747,10 @@ struct VolumeProbe<F, S> {
     settle: S,
 }
 
-const BUILD_DIR_PREVIEW_NOTE: &str = "allocated_bytes is the space the folder's files occupy on disk now, \
-hard links counted once. It is not a promise of how much free space the volume will gain: \
-compression, deduplication, reflinks, snapshots and files held open by running programs can make the gain smaller.";
+const BUILD_DIR_PREVIEW_NOTE: &str = "allocated_bytes is the space the filesystem reports for the folder's files, \
+hard links counted once. It is not a promise of how much free space the volume will gain: on compressed \
+Btrfs it is the uncompressed size (measured: a 300 MB compressible file reported 300 MB and used about \
+11 MB), and deduplication, reflinks, snapshots and files held open by running programs make the gain smaller too.";
 
 const BUILD_DIR_EXECUTION_NOTE: &str = "removed_logical_bytes is the sum of the removed files' sizes, \
 not the space returned to the volume. volume_free_change_bytes is the change in free space of the volume \
@@ -847,7 +854,13 @@ fn cleanup_history(args: &Value) -> Value {
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
     let entries = history::read_entries();
     let start = entries.len().saturating_sub(limit);
-    json!({ "entries": &entries[start..] })
+    let entries = &entries[start..];
+    let events: Vec<history::HistoryEvent> = entries
+        .iter()
+        .map(|line| history::parse_entry(line))
+        .collect();
+    // `entries` keeps the raw lines for existing clients.
+    json!({ "events": events, "entries": entries })
 }
 
 fn tool_definitions() -> Value {
@@ -921,7 +934,7 @@ fn tool_definitions() -> Value {
         {
             "name": "clean_targets",
             "title": "Clean targets",
-            "description": "Clean acari targets. dry_run defaults to true. Only apply after the user agrees. Dangerous targets need allow_dangerous=true; administrator operations are report-only. Per result: estimated_bytes is the size measured before cleaning, not a promise of free space; freed is the logical size of the removed files (or a supported command's own report), not the space returned to the volume; volume_free_change_bytes is the volume's free-space change measured before and after, net of concurrent activity, null when not measured.",
+            "description": "Clean acari targets. dry_run defaults to true. Only apply after the user agrees. Dangerous targets need allow_dangerous=true; administrator operations are report-only. Per result: estimated_logical_bytes is the logical size of the files found before cleaning, not a promise of free space; removed_logical_bytes is the logical size of the removed files (or a supported command's own report), not the space returned to the volume; volume_free_change_bytes is the volume's free-space change measured before and after (volume_settled: pending writes committed first), net of concurrent activity, null when not measured. estimated_bytes, bytes, freed and total_bytes are deprecated aliases.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -936,7 +949,7 @@ fn tool_definitions() -> Value {
         {
             "name": "delete_build_dir",
             "title": "Delete a project build folder",
-            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees. allocated_bytes is the space the folder occupies now (not a promise of free space gained). After deletion, removed_logical_bytes is the sum of the removed files' sizes and volume_free_change_bytes the measured change in the volume's free space (net of concurrent activity, null when not measured): report the latter as space recovered. bytes and freed are deprecated aliases of allocated_bytes and removed_logical_bytes.",
+            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees. allocated_bytes is the space the filesystem reports for the folder (not a promise of free space gained; on compressed Btrfs it is the uncompressed size and can be several times the real gain). After deletion, removed_logical_bytes is the sum of the removed files' sizes and volume_free_change_bytes the measured change in the volume's free space (net of concurrent activity, null when not measured): report the latter as space recovered. bytes and freed are deprecated aliases of allocated_bytes and removed_logical_bytes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -950,7 +963,7 @@ fn tool_definitions() -> Value {
         {
             "name": "cleanup_history",
             "title": "Cleanup history",
-            "description": "Recent cleanups performed by acari (terminal, desktop and MCP). Sizes in entries are logical sizes of removed files (reclaimed=, removed_logical_bytes, and bytes in older path-cleanup entries), not space returned to the volume; path-cleanup entries carry volume_free_change_bytes and Clean completed lines volume_free_changes=[path:change] when measured.",
+            "description": "Recent cleanups performed by acari (terminal, desktop and MCP). `events` are parsed entries: kind clean_completed (a run) or path_cleanup (one removed folder) or other. removed_logical_bytes is the logical size of removed files, not space returned to the volume; volume_free_change_bytes / volume_free_changes are the measured free-space changes (null or empty when not measured). `entries` keeps the raw log lines.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "limit": { "type": "integer", "minimum": 1, "default": 20 } },
@@ -1064,6 +1077,16 @@ mod tests {
             fs::create_dir(outside.path().join("target")).unwrap();
             assert!(validate_build_dir(&outside.path().join("target")).is_err());
         }
+    }
+
+    #[test]
+    fn cleanup_history_returns_parsed_events_and_raw_entries() {
+        let v = cleanup_history(&json!({ "limit": 5 }));
+        assert!(v["events"].is_array());
+        assert_eq!(
+            v["events"].as_array().unwrap().len(),
+            v["entries"].as_array().unwrap().len()
+        );
     }
 
     #[test]

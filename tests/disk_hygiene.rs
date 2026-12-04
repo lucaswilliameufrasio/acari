@@ -167,6 +167,11 @@ mod unix {
         );
         assert!(v["missing_bytes"].as_u64().unwrap() > 0);
         assert_eq!(v["targets"][0]["freed"], 5);
+        assert_eq!(v["targets"][0]["removed_logical_bytes"], 5);
+        assert!(
+            v["targets"][0]["volume_free_change_bytes"].is_i64(),
+            "ensure measures the home volume after each target: {v}"
+        );
         assert!(!file.exists());
         #[cfg(target_os = "linux")]
         assert_eq!(
@@ -401,6 +406,12 @@ esac
         let result = &response["result"]["structuredContent"]["results"][0];
         assert_eq!(result["errors"], 0, "{response}");
         assert!(result["freed"].as_u64().unwrap() > 0);
+        assert_eq!(result["removed_logical_bytes"], result["freed"]);
+        assert_eq!(result["estimated_logical_bytes"], result["estimated_bytes"]);
+        assert_eq!(
+            response["result"]["structuredContent"]["total_removed_logical_bytes"],
+            result["freed"]
+        );
         assert!(!cache.exists());
     }
 

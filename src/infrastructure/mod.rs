@@ -22,3 +22,4 @@ pub mod macos;
 pub use linux as platform;
 #[cfg(target_os = "macos")]
 pub use macos as platform;
+pub mod timestamps;

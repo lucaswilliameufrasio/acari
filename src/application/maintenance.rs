@@ -88,7 +88,7 @@ fn stopped_containers(engine: &str, days: u64, apply: bool) -> Result<()> {
         if entry["Id"] != id || state["Status"] != "exited" {
             continue;
         }
-        let stopped = super::timestamps::rfc3339_seconds(
+        let stopped = crate::infrastructure::timestamps::rfc3339_seconds(
             state["FinishedAt"]
                 .as_str()
                 .context("unknown container stop time")?,
@@ -245,7 +245,7 @@ fn simulator(target: Target, id: &str, home: &Path, days: u64, apply: bool) -> R
                 }
             }
             ensure!(newer, "preserving newest usable runtime on this platform");
-            let last = super::timestamps::rfc3339_seconds(
+            let last = crate::infrastructure::timestamps::rfc3339_seconds(
                 runtime["lastUsedAt"]
                     .as_str()
                     .context("missing runtime last-use date")?,

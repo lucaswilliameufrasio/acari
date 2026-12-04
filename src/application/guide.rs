@@ -285,6 +285,19 @@ pub fn build_report_cancellable(
     Some(report)
 }
 
+/// Repeated removals of one build output within the window.
+#[derive(Clone, Copy)]
+struct Recurrence {
+    count: u64,
+    /// Logical size of the removed files.
+    removed_logical: u64,
+    /// Net measured volume free-space change, over `measured` cleanups.
+    volume_gain: i128,
+    measured: u64,
+    first: u64,
+    last: u64,
+}
+
 fn explain_recurring(
     findings: &mut Vec<Finding>,
     entries: &[String],
@@ -317,48 +330,41 @@ fn explain_recurring(
     };
     let mut totals = BTreeMap::new();
     for entry in entries {
-        let parsed = if let Some(json) = entry.strip_prefix("path-cleanup ") {
-            serde_json::from_str::<crate::infrastructure::history::PathCleanup>(json)
-                .ok()
-                .map(|e| {
-                    (
-                        group(&e.path, e.repository.as_deref()),
-                        e.removed_logical_bytes,
-                        e.at,
-                    )
-                })
-        } else {
-            let Some((stamp, rest)) = entry.split_once(" | Build folder deleted (mcp) | path=")
-            else {
-                continue;
-            };
-            let Some((path, bytes)) = rest.rsplit_once(" reclaimed=") else {
-                continue;
-            };
-            let Ok(bytes) = bytes.parse::<u64>() else {
-                continue;
-            };
-            let Ok(at) = super::timestamps::legacy_utc_seconds(stamp) else {
-                continue;
-            };
-            Some((group(Path::new(path), None), bytes, at))
-        };
-        let Some((key, bytes, at)) = parsed else {
+        let crate::infrastructure::history::HistoryEvent::PathCleanup {
+            at,
+            path,
+            removed_logical_bytes: bytes,
+            volume_free_change_bytes,
+            repository,
+        } = crate::infrastructure::history::parse_entry(entry)
+        else {
             continue;
         };
+        let key = group(&path, repository.as_deref());
         if at > now || now - at > 7 * 86400 || bytes == 0 {
             continue;
         }
-        let (count, total, first, last) = totals.entry(key).or_insert((0u64, 0u64, at, at));
-        *count += 1;
-        *total = total.saturating_add(bytes);
-        *first = (*first).min(at);
-        *last = (*last).max(at);
+        let t = totals.entry(key).or_insert(Recurrence {
+            count: 0,
+            removed_logical: 0,
+            volume_gain: 0,
+            measured: 0,
+            first: at,
+            last: at,
+        });
+        t.count += 1;
+        t.removed_logical = t.removed_logical.saturating_add(bytes);
+        if let Some(change) = volume_free_change_bytes {
+            t.volume_gain += change;
+            t.measured += 1;
+        }
+        t.first = t.first.min(at);
+        t.last = t.last.max(at);
     }
     let represented: std::collections::HashSet<_> =
         findings.iter().map(|f| group(&f.path, None)).collect();
-    for (path, (count, _, _, _)) in &totals {
-        if *count < 2
+    for (path, t) in &totals {
+        if t.count < 2
             || represented.contains(path)
             || !data.roots.iter().any(|root| path.starts_with(root))
         {
@@ -380,9 +386,16 @@ fn explain_recurring(
         });
     }
     for f in findings.iter_mut() {
-        let Some(&(count, total, first, last)) = totals.get(&group(&f.path, None)) else {
+        let Some(t) = totals.get(&group(&f.path, None)) else {
             continue;
         };
+        let Recurrence {
+            count,
+            removed_logical: total,
+            first,
+            last,
+            ..
+        } = *t;
         if count < 2 {
             continue;
         }
@@ -408,6 +421,13 @@ fn explain_recurring(
             format_bytes(total),
             (last - first).div_ceil(86400).max(1)
         );
+        if t.measured > 0 {
+            let gain = format_bytes(u64::try_from(t.volume_gain.max(0)).unwrap_or(u64::MAX));
+            f.hint.push_str(&format!(
+                " The volume regained {gain} in the {} cleanup(s) where it was measured.",
+                t.measured
+            ));
+        }
         if let Some(sample) = samples.iter().rev().find(|s| s.at >= first && s.at <= now) {
             f.hint.push_str(&format!(
                 " Volume free at last sample: {}.",
@@ -1172,12 +1192,56 @@ mod tests {
             details: vec![],
         }];
         let now =
-            crate::application::timestamps::legacy_utc_seconds("2026-11-26 09:00:00").unwrap();
+            crate::infrastructure::timestamps::legacy_utc_seconds("2026-11-26 09:00:00").unwrap();
         explain_recurring(&mut findings, &history, &ExploreData::default(), &[], now);
         assert_eq!(findings[0].category, Category::Recurring);
         assert!(findings[0].hint.contains(&format_bytes(38_000_000_000)));
         assert!(findings[0].hint.contains("CARGO_TARGET_DIR"));
         assert_eq!(findings[0].bytes, 100);
+    }
+
+    #[test]
+    fn recurring_hint_reports_measured_volume_gain_apart_from_logical_size() {
+        let now = 1_800_000_000;
+        let entry = |at: u64, change: Option<i64>| {
+            format!(
+                r#"path-cleanup {{"path":"/repo/target","removed_logical_bytes":3000000000,"volume_free_change_bytes":{},"at":{at},"repository":null}}"#,
+                change.map_or("null".to_owned(), |c| c.to_string())
+            )
+        };
+        let history = vec![
+            entry(now - 3_600, Some(1_000_000_000)),
+            entry(now - 7_200, Some(500_000_000)),
+            entry(now - 10_800, None),
+        ];
+        let mut findings = vec![Finding {
+            path: "/repo/target".into(),
+            bytes: 100,
+            files: 1,
+            category: Category::ProjectBuilds,
+            label: "build".into(),
+            risk: Risk::Safe,
+            action: Action::Review,
+            hint: String::new(),
+            idle_days: None,
+            details: vec![],
+        }];
+        explain_recurring(&mut findings, &history, &ExploreData::default(), &[], now);
+        let hint = &findings[0].hint;
+        assert!(
+            hint.contains(&format!(
+                "{} of files removed (logical size) across 3 cleanups",
+                format_bytes(9_000_000_000)
+            )),
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!(
+                "regained {} in the 2 cleanup(s) where it was measured",
+                format_bytes(1_500_000_000)
+            )),
+            "{hint}"
+        );
     }
 
     #[test]

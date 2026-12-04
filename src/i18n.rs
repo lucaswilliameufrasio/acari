@@ -228,6 +228,115 @@ pub mod msg {
         }
     }
 
+    /// "+1.2 GB" / "-3.0 MB" for a free-space change.
+    pub fn signed_bytes(bytes: i128) -> String {
+        let size =
+            crate::domain::format_bytes(u64::try_from(bytes.unsigned_abs()).unwrap_or(u64::MAX));
+        format!("{}{size}", if bytes < 0 { "-" } else { "+" })
+    }
+
+    /// One history entry for `acari history`. Sizes removed are logical;
+    /// only the volume figures are recovered space.
+    pub fn history_event(
+        lang: Language,
+        event: &crate::infrastructure::history::HistoryEvent,
+    ) -> String {
+        use crate::infrastructure::history::HistoryEvent;
+        let pt = lang == Language::Portuguese;
+        let unmeasured = if pt { "não medido" } else { "not measured" };
+        let logical = |bytes: Option<u64>| match bytes {
+            Some(b) => format!(
+                "{} {}",
+                crate::domain::format_bytes(b),
+                if pt {
+                    "removidos (tamanho lógico)"
+                } else {
+                    "removed (logical size)"
+                }
+            ),
+            None => format!(
+                "{} {unmeasured}",
+                if pt {
+                    "tamanho removido"
+                } else {
+                    "removed size"
+                }
+            ),
+        };
+        let volume = |change: Option<i128>| match change {
+            Some(c) => signed_bytes(c),
+            None => unmeasured.to_owned(),
+        };
+        match event {
+            HistoryEvent::CleanCompleted {
+                at,
+                source,
+                targets,
+                removed_logical_bytes,
+                volume_free_changes,
+                errors,
+            } => {
+                let mut parts = vec![
+                    at.clone(),
+                    match source {
+                        Some(source) => {
+                            format!("{} ({source})", if pt { "limpeza" } else { "clean" })
+                        }
+                        None => (if pt { "limpeza" } else { "clean" }).to_owned(),
+                    },
+                ];
+                if let Some(targets) = targets {
+                    parts.push(format!(
+                        "{targets} {}",
+                        if pt { "alvo(s)" } else { "target(s)" }
+                    ));
+                }
+                parts.push(logical(*removed_logical_bytes));
+                for v in volume_free_changes {
+                    parts.push(format!(
+                        "{} {}: {}",
+                        if pt {
+                            "espaço livre em"
+                        } else {
+                            "free space on"
+                        },
+                        v.volume.display(),
+                        volume(v.change_bytes)
+                    ));
+                }
+                if let Some(errors) = errors {
+                    parts.push(format!(
+                        "{errors} {}",
+                        if pt { "erro(s)" } else { "error(s)" }
+                    ));
+                }
+                parts.join(" · ")
+            }
+            HistoryEvent::PathCleanup {
+                at,
+                path,
+                removed_logical_bytes,
+                volume_free_change_bytes,
+                ..
+            } => [
+                crate::config::target_config::unix_secs_to_local(*at),
+                path.display().to_string(),
+                logical(Some(*removed_logical_bytes)),
+                format!(
+                    "{}: {}",
+                    if pt {
+                        "espaço livre no volume"
+                    } else {
+                        "volume free space"
+                    },
+                    volume(*volume_free_change_bytes)
+                ),
+            ]
+            .join(" · "),
+            HistoryEvent::Other { line } => line.clone(),
+        }
+    }
+
     /// "Volume free space: +1.2 GB" per touched volume; empty when none.
     pub fn volume_free_changes(
         lang: Language,
@@ -238,10 +347,7 @@ pub mod msg {
             .map(|change| {
                 let value = match change.change_bytes {
                     Some(bytes) => {
-                        let size = crate::domain::format_bytes(
-                            u64::try_from(bytes.unsigned_abs()).unwrap_or(u64::MAX),
-                        );
-                        let sign = if bytes < 0 { "-" } else { "+" };
+                        let signed = signed_bytes(bytes);
                         let lag = if change.settled == Some(false) {
                             match lang {
                                 Language::Portuguese => " (pode subir após o disco gravar)",
@@ -250,7 +356,7 @@ pub mod msg {
                         } else {
                             ""
                         };
-                        format!("{sign}{size}{lag}")
+                        format!("{signed}{lag}")
                     }
                     None => match lang {
                         Language::Portuguese => "não medido".into(),
