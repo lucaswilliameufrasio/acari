@@ -722,6 +722,24 @@ fn validate_build_dir(path: &Path) -> Result<(PathBuf, BuildKind), String> {
 }
 
 fn delete_build_dir(args: &Value) -> Result<Value, String> {
+    if let Some(paths) = args.get("paths") {
+        if args.get("path").is_some() {
+            return Err("pass either `path` or `paths`, not both".into());
+        }
+        let paths = paths
+            .as_array()
+            .ok_or("`paths` must be an array of strings")?;
+        let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+        return delete_build_dirs_with(
+            paths,
+            dry_run,
+            BatchEffects {
+                volumes: crate::infrastructure::df::VolumeTracker::system(),
+                record: history::record_path_cleanup,
+                append: |line: String| history::append_entry(&line),
+            },
+        );
+    }
     delete_build_dir_with(
         args,
         VolumeProbe {
@@ -775,8 +793,63 @@ fn delete_build_dir_with(
     let raw = args
         .get("path")
         .and_then(Value::as_str)
-        .ok_or("pass `path` (a project_builds finding from disk_guide)")?;
+        .ok_or("pass `path` (a project_builds finding from disk_guide) or `paths`")?;
     let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+    let prepared = prepare_build_dir(raw, dry_run)?;
+    // validate_build_dir guarantees a parent; it stays on the same volume
+    // after the folder itself is gone.
+    let volume = prepared
+        .path
+        .parent()
+        .ok_or("no parent directory")?
+        .to_owned();
+    let free_before = if dry_run { None } else { volume_free(&volume) };
+    let (r, failures) = remove_build_dir(&prepared, dry_run);
+    let volume_settled = if dry_run { None } else { settle(&volume) };
+    let free_after = if dry_run { None } else { volume_free(&volume) };
+    let volume_free_change_bytes = free_before
+        .zip(free_after)
+        .map(|(before, after)| i128::from(after) - i128::from(before));
+    let removed_logical_bytes = (!dry_run).then_some(r.reclaimed_bytes);
+    if !dry_run {
+        record(
+            prepared.path.clone(),
+            r.reclaimed_bytes,
+            volume_free_change_bytes,
+        );
+    }
+    Ok(json!({
+        "dry_run": dry_run,
+        "path": prepared.path,
+        "kind": prepared.kind,
+        "unmeasured_paths": prepared.unmeasured_paths,
+        "allocated_bytes": prepared.allocated_bytes,
+        "removed_logical_bytes": removed_logical_bytes,
+        "volume_free_change_bytes": volume_free_change_bytes,
+        "volume_settled": volume_settled,
+        "bytes": prepared.allocated_bytes,
+        "freed": removed_logical_bytes.unwrap_or(0),
+        "note": if dry_run { BUILD_DIR_PREVIEW_NOTE } else { BUILD_DIR_EXECUTION_NOTE },
+        "errors": r.errors,
+        "error_detail": r.error_detail,
+        "failed_paths": failures.failed_paths(),
+        "failed_bytes": failures.failed_bytes,
+        "failed_paths_total": failures.failed_paths_total(),
+        "failed_paths_truncated": failures.failed_paths_truncated(),
+    }))
+}
+
+/// A validated build folder, measured and ready to remove.
+struct PreparedBuildDir {
+    path: PathBuf,
+    kind: BuildKind,
+    unmeasured_paths: Value,
+    /// Allocated blocks, not file lengths.
+    allocated_bytes: u64,
+    target: CleanTarget,
+}
+
+fn prepare_build_dir(raw: &str, dry_run: bool) -> Result<PreparedBuildDir, String> {
     let (path, kind) = validate_build_dir(&crate::domain::expand_tilde(raw))?;
     let data = explore::explore(
         std::slice::from_ref(&path),
@@ -787,7 +860,6 @@ fn delete_build_dir_with(
         },
         |_| {},
     );
-    // explore measures allocated blocks, not file lengths.
     let allocated_bytes = data.dirs.get(&path).map_or(0, |s| s.bytes);
     if !dry_run && data.errors != 0 {
         return Err("refusing deletion after an incomplete build directory scan".into());
@@ -802,14 +874,23 @@ fn delete_build_dir_with(
         delete_entire: true,
         ..Default::default()
     };
-    // validate_build_dir guarantees a parent; it stays on the same volume
-    // after the folder itself is gone.
-    let volume = path.parent().ok_or("no parent directory")?.to_owned();
-    let free_before = if dry_run { None } else { volume_free(&volume) };
+    Ok(PreparedBuildDir {
+        path,
+        kind,
+        unmeasured_paths: json!(data.unmeasured_paths),
+        allocated_bytes,
+        target,
+    })
+}
+
+fn remove_build_dir(
+    prepared: &PreparedBuildDir,
+    dry_run: bool,
+) -> (crate::domain::CleanResult, infra_cleaner::FailureDetails) {
     let mut failures = infra_cleaner::FailureDetails::default();
     let r = infra_cleaner::clean_target_detailed(
-        &target,
-        allocated_bytes,
+        &prepared.target,
+        prepared.allocated_bytes,
         0,
         if dry_run {
             CleanMode::DryRun
@@ -820,33 +901,126 @@ fn delete_build_dir_with(
         &Default::default(),
         &mut failures,
     );
-    let volume_settled = if dry_run { None } else { settle(&volume) };
-    let free_after = if dry_run { None } else { volume_free(&volume) };
-    let volume_free_change_bytes = free_before
-        .zip(free_after)
-        .map(|(before, after)| i128::from(after) - i128::from(before));
-    let removed_logical_bytes = (!dry_run).then_some(r.reclaimed_bytes);
+    (r, failures)
+}
+
+/// Most folders one `paths` call accepts, keeping the response bounded.
+const BUILD_DIR_BATCH_LIMIT: usize = 50;
+
+const BUILD_DIR_BATCH_NOTE: &str = "Each result's allocated_bytes is the space that folder occupies now \
+(not a promise of free space gained) and removed_logical_bytes the sum of its removed files' sizes. \
+volume_free_changes measures each volume once before and once after the whole batch: that is the \
+space recovered, net of concurrent disk activity (change_bytes null when not measured).";
+
+/// Side effects of a batch, injected by tests.
+struct BatchEffects<F, S, R, A> {
+    volumes: crate::infrastructure::df::VolumeTracker<F, S>,
+    record: R,
+    append: A,
+}
+
+fn delete_build_dirs_with<F, S, R, A>(
+    raws: &[Value],
+    dry_run: bool,
+    effects: BatchEffects<F, S, R, A>,
+) -> Result<Value, String>
+where
+    F: FnMut(&Path) -> Option<u64>,
+    S: FnMut(&Path) -> Option<bool>,
+    R: FnMut(PathBuf, u64, Option<i128>),
+    A: FnOnce(String),
+{
+    let BatchEffects {
+        mut volumes,
+        mut record,
+        append,
+    } = effects;
+    if raws.is_empty() {
+        return Err("`paths` is empty".into());
+    }
+    if raws.len() > BUILD_DIR_BATCH_LIMIT {
+        return Err(format!(
+            "pass at most {BUILD_DIR_BATCH_LIMIT} paths per call"
+        ));
+    }
+    let mut prepared: Vec<PreparedBuildDir> = Vec::new();
+    let mut refused = Vec::new();
+    for raw in raws {
+        let Some(raw) = raw.as_str() else {
+            refused.push(json!({ "path": raw, "reason": "not a string" }));
+            continue;
+        };
+        match prepare_build_dir(raw, dry_run) {
+            Ok(dir) => {
+                if let Some(other) = prepared
+                    .iter()
+                    .find(|p| dir.path.starts_with(&p.path) || p.path.starts_with(&dir.path))
+                {
+                    refused.push(json!({
+                        "path": raw,
+                        "reason": format!("overlaps {} in the same call", other.path.display()),
+                    }));
+                } else {
+                    prepared.push(dir);
+                }
+            }
+            Err(reason) => refused.push(json!({ "path": raw, "reason": reason })),
+        }
+    }
     if !dry_run {
-        record(path.clone(), r.reclaimed_bytes, volume_free_change_bytes);
+        for dir in &prepared {
+            volumes.track(dir.path.parent().unwrap_or(&dir.path));
+        }
+    }
+    let mut results = Vec::new();
+    let (mut total_allocated, mut total_removed, mut errors) = (0_u64, 0_u64, 0_u64);
+    for dir in &prepared {
+        let (r, failures) = remove_build_dir(dir, dry_run);
+        total_allocated = total_allocated.saturating_add(dir.allocated_bytes);
+        errors = errors.saturating_add(r.errors);
+        let removed = (!dry_run).then_some(r.reclaimed_bytes);
+        if !dry_run {
+            total_removed = total_removed.saturating_add(r.reclaimed_bytes);
+            // Per-folder volume changes cannot be told apart within a batch.
+            record(dir.path.clone(), r.reclaimed_bytes, None);
+        }
+        results.push(json!({
+            "path": dir.path,
+            "kind": dir.kind,
+            "unmeasured_paths": dir.unmeasured_paths,
+            "allocated_bytes": dir.allocated_bytes,
+            "removed_logical_bytes": removed,
+            "errors": r.errors,
+            "error_detail": r.error_detail,
+            "failed_paths": failures.failed_paths(),
+            "failed_bytes": failures.failed_bytes,
+            "failed_paths_total": failures.failed_paths_total(),
+            "failed_paths_truncated": failures.failed_paths_truncated(),
+        }));
+    }
+    let volume_free_changes = if dry_run {
+        Vec::new()
+    } else {
+        volumes.finish()
+    };
+    if !dry_run && !prepared.is_empty() {
+        append(history::clean_completed_line(
+            "mcp",
+            prepared.len() as u64,
+            total_removed,
+            &volume_free_changes,
+            errors,
+        ));
     }
     Ok(json!({
         "dry_run": dry_run,
-        "path": path,
-        "kind": kind,
-        "unmeasured_paths": data.unmeasured_paths,
-        "allocated_bytes": allocated_bytes,
-        "removed_logical_bytes": removed_logical_bytes,
-        "volume_free_change_bytes": volume_free_change_bytes,
-        "volume_settled": volume_settled,
-        "bytes": allocated_bytes,
-        "freed": removed_logical_bytes.unwrap_or(0),
-        "note": if dry_run { BUILD_DIR_PREVIEW_NOTE } else { BUILD_DIR_EXECUTION_NOTE },
-        "errors": r.errors,
-        "error_detail": r.error_detail,
-        "failed_paths": failures.failed_paths(),
-        "failed_bytes": failures.failed_bytes,
-        "failed_paths_total": failures.failed_paths_total(),
-        "failed_paths_truncated": failures.failed_paths_truncated(),
+        "results": results,
+        "refused": refused,
+        "total_allocated_bytes": total_allocated,
+        "total_removed_logical_bytes": (!dry_run).then_some(total_removed),
+        "volume_free_changes": volume_free_changes,
+        "errors": errors,
+        "note": BUILD_DIR_BATCH_NOTE,
     }))
 }
 
@@ -949,14 +1123,20 @@ fn tool_definitions() -> Value {
         {
             "name": "delete_build_dir",
             "title": "Delete a project build folder",
-            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees. allocated_bytes is the space the filesystem reports for the folder (not a promise of free space gained; on compressed Btrfs it is the uncompressed size and can be several times the real gain). After deletion, removed_logical_bytes is the sum of the removed files' sizes and volume_free_change_bytes the measured change in the volume's free space (net of concurrent activity, null when not measured): report the latter as space recovered. bytes and freed are deprecated aliases of allocated_bytes and removed_logical_bytes.",
+            "description": "Delete one regenerable build folder (e.g. target/ next to Cargo.toml, node_modules/ next to package.json) inside the home directory. Anything else is refused. dry_run defaults to true; pass dry_run=false only after the user agrees. allocated_bytes is the space the filesystem reports for the folder (not a promise of free space gained; on compressed Btrfs it is the uncompressed size and can be several times the real gain). After deletion, removed_logical_bytes is the sum of the removed files' sizes and volume_free_change_bytes the measured change in the volume's free space (net of concurrent activity, null when not measured): report the latter as space recovered. bytes and freed are deprecated aliases of allocated_bytes and removed_logical_bytes. With paths (up to 50 folders), invalid or overlapping folders are listed in refused and the rest proceed; results hold per-folder allocated_bytes and removed_logical_bytes, and volume_free_changes the measured change of each volume across the batch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": { "type": "string", "description": "One build folder" },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": BUILD_DIR_BATCH_LIMIT,
+                        "description": "Several build folders in one call (instead of path); each volume is measured once for the whole batch",
+                    },
                     "dry_run": { "type": "boolean", "default": true },
                 },
-                "required": ["path"],
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
         },
@@ -1229,5 +1409,83 @@ mod tests {
         .unwrap();
         assert_eq!(done["volume_free_change_bytes"], -500);
         assert_eq!(done["volume_settled"], Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_build_dirs_measures_each_volume_once_for_the_batch() {
+        use crate::infrastructure::df::VolumeTracker;
+        let (_a, first) = sparse_build_dir();
+        let (_b, second) = sparse_build_dir();
+        let nested = first.join("debug");
+        let paths = json!([first, second, "/etc", nested]);
+
+        let dry = delete_build_dirs_with(
+            paths.as_array().unwrap(),
+            true,
+            BatchEffects {
+                volumes: VolumeTracker::new(
+                    |_: &Path| -> Option<u64> { panic!("a dry run must not measure") },
+                    |_: &Path| -> Option<bool> { panic!("a dry run must not sync") },
+                ),
+                record: |_, _, _| panic!("a dry run must not write history"),
+                append: |_: String| panic!("a dry run must not write history"),
+            },
+        )
+        .unwrap();
+        assert_eq!(dry["results"].as_array().unwrap().len(), 2, "{dry}");
+        assert_eq!(dry["refused"].as_array().unwrap().len(), 2, "{dry}");
+        assert_eq!(dry["total_removed_logical_bytes"], Value::Null);
+        assert_eq!(dry["volume_free_changes"], json!([]));
+        assert!(first.exists() && second.exists());
+
+        let mut readings = [1_000_u64, 9_000].into_iter();
+        let mut reads = 0;
+        let mut recorded = Vec::new();
+        let mut line = None;
+        let done = delete_build_dirs_with(
+            json!([first, second]).as_array().unwrap(),
+            false,
+            BatchEffects {
+                volumes: VolumeTracker::new(
+                    |_: &Path| {
+                        reads += 1;
+                        readings.next()
+                    },
+                    |_: &Path| Some(true),
+                ),
+                record: |path, logical, change| recorded.push((path, logical, change)),
+                append: |l: String| line = Some(l),
+            },
+        )
+        .unwrap();
+        assert!(!first.exists() && !second.exists());
+        assert_eq!(reads, 2, "one volume: one reading before and one after");
+        assert_eq!(done["total_removed_logical_bytes"], 2 * 64 * 1024 * 1024);
+        assert_eq!(done["volume_free_changes"][0]["change_bytes"], 8_000);
+        assert_eq!(done["errors"], 0);
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded
+                .iter()
+                .all(|(_, logical, change)| *logical == 64 * 1024 * 1024 && change.is_none())
+        );
+        let line = line.unwrap();
+        assert!(line.contains("Clean completed (mcp) | targets=2"), "{line}");
+        assert!(line.contains(":8000]"), "{line}");
+    }
+
+    #[test]
+    fn delete_build_dir_rejects_path_with_paths_and_oversized_batches() {
+        let both = delete_build_dir(&json!({ "path": "/x", "paths": ["/y"] }));
+        assert!(both.unwrap_err().contains("not both"));
+        let many = vec![json!("/nope"); BUILD_DIR_BATCH_LIMIT + 1];
+        let too_many = delete_build_dir(&json!({ "paths": many }));
+        assert!(too_many.unwrap_err().contains("at most"));
+        assert!(
+            delete_build_dir(&json!({ "paths": [] }))
+                .unwrap_err()
+                .contains("empty")
+        );
     }
 }

@@ -307,7 +307,7 @@ registers it for you; manually it is just `acari mcp` as a stdio server.
 | `largest_paths` | du-style drill-down into a folder |
 | `list_targets` / `scan_targets` | acari's cleanup targets and their sizes |
 | `clean_targets` | clean targets: **dry run by default**, dangerous targets need `allow_dangerous`, sudo targets are refused. `failed_paths` lists at most 20 paths per target, including in `likely_not_removable` previews; use `failed_paths_total` for the full count. |
-| `delete_build_dir` | delete one build folder (e.g. `target/` next to `Cargo.toml`) inside home: **dry run by default** |
+| `delete_build_dir` | delete one build folder (`path`, e.g. `target/` next to `Cargo.toml`) or up to 50 (`paths`) inside home: **dry run by default**. With `paths`, invalid or overlapping folders go to `refused`, the rest proceed, and each volume is measured once for the whole batch (`volume_free_changes`). |
 | `cleanup_history` | recent cleanups |
 
 ### Usage
