@@ -1,1 +1,4 @@
 /target
+/tests/snapshots/desktop/*.diff.png
+/tests/snapshots/desktop/*.new.png
+/tests/snapshots/desktop/*.old.png
