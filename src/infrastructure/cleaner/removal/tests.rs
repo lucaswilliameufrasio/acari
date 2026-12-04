@@ -1,0 +1,132 @@
+#[cfg(unix)]
+use std::fs;
+use std::path::PathBuf;
+
+use super::RemovalOutcome;
+#[cfg(unix)]
+use super::{
+    CleanupTargetIdentity, canonicalize_cleanup_target, cleanup_target_identities_agree,
+    cleanup_target_identity_matches,
+};
+use crate::infrastructure::cleaner::failures::FAILED_PATHS_LIMIT;
+
+#[test]
+fn failure_sample_is_capped_without_losing_totals() {
+    let count = FAILED_PATHS_LIMIT + 1;
+    let paths: Vec<_> = (0..count)
+        .map(|index| PathBuf::from(format!("failure-{index}")))
+        .collect();
+    let mut outcome = RemovalOutcome::complete(0, 0);
+    for (index, path) in paths.iter().enumerate() {
+        outcome.record_failure(path, (index + 1) as u64);
+    }
+
+    let failures = &outcome.failures;
+    let expected_bytes: u64 = (1..=count as u64).sum();
+    assert_eq!(failures.failed_paths().len(), FAILED_PATHS_LIMIT);
+    assert_eq!(failures.failed_paths(), &paths[..FAILED_PATHS_LIMIT]);
+    assert_eq!(failures.failed_bytes, expected_bytes);
+    assert_eq!(outcome.errors(), count as u64);
+    let json = serde_json::to_value(failures).unwrap();
+    assert_eq!(json["failed_paths_total"], count);
+    assert_eq!(json["failed_paths_truncated"], true);
+    assert_eq!(json["failed_bytes"], expected_bytes);
+}
+
+#[test]
+fn failure_sample_includes_every_path_below_limit() {
+    let paths = ["first", "second", "third"].map(PathBuf::from);
+    let mut outcome = RemovalOutcome::complete(0, 0);
+    for path in &paths {
+        outcome.record_failure(path, 3);
+    }
+
+    assert_eq!(outcome.failures.failed_paths(), &paths);
+    assert_eq!(outcome.errors(), 3);
+    let json = serde_json::to_value(&outcome.failures).unwrap();
+    assert_eq!(json["failed_paths_total"], 3);
+    assert_eq!(json["failed_paths_truncated"], false);
+    assert_eq!(json["failed_bytes"], 9);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_target_replaced_after_resolution() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp.path().join("selected");
+    let replacement = temp.path().join("replacement");
+    fs::create_dir(&selected).unwrap();
+    fs::write(selected.join("keep.txt"), b"preserve selected directory").unwrap();
+    fs::create_dir(&replacement).unwrap();
+    fs::write(
+        replacement.join("keep.txt"),
+        b"preserve replacement directory",
+    )
+    .unwrap();
+    let resolved = canonicalize_cleanup_target(&selected).unwrap();
+    fs::remove_dir_all(&selected).unwrap();
+    symlink(&replacement, &selected).unwrap();
+
+    assert!(!cleanup_target_identity_matches(
+        &resolved.0,
+        resolved.1,
+        resolved.2
+    ));
+    assert_eq!(
+        fs::read(replacement.join("keep.txt")).unwrap(),
+        b"preserve replacement directory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_resolution_requires_identity_to_match_before_and_after_resolution() {
+    let identity = CleanupTargetIdentity {
+        device: 1,
+        inode: 10,
+        is_dir: true,
+        is_file: false,
+        is_symlink: false,
+    };
+    let replaced = CleanupTargetIdentity {
+        inode: 11,
+        ..identity
+    };
+
+    assert!(cleanup_target_identities_agree(
+        identity, identity, identity
+    ));
+    assert!(!cleanup_target_identities_agree(
+        identity, replaced, replaced
+    ));
+    assert!(!cleanup_target_identities_agree(
+        identity, identity, replaced
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_links_inside_a_target_count_their_length_once() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    fs::create_dir_all(target.join("a")).unwrap();
+    fs::write(target.join("a/file"), vec![7u8; 4096]).unwrap();
+    fs::hard_link(target.join("a/file"), target.join("link")).unwrap();
+    fs::write(target.join("other"), vec![1u8; 100]).unwrap();
+    let outcome = super::remove_directory_contents(
+        &target,
+        true,
+        &mut |_| {},
+        &Arc::new(AtomicBool::new(false)),
+    );
+    assert!(outcome.complete);
+    assert!(!target.exists());
+    assert_eq!(outcome.reclaimed_bytes, 4096 + 100);
+    assert_eq!(
+        outcome.removed_entries, 3,
+        "every link is still a removed entry"
+    );
+}
