@@ -7156,7 +7156,7 @@ SOFTWARE.
 ## MIT License
 
 ### Used by:
-- [acari 1.0.1]( https://github.com/lucaswilliameufrasio/acari )
+- [acari 1.1.0]( https://github.com/lucaswilliameufrasio/acari )
 
 ````text
 MIT License
