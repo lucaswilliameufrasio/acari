@@ -61,8 +61,18 @@ jobs:
         run: |
           sed -i "s/^version = \".*\"/version = \"$V\"/" Cargo.toml
 
-      - name: Regenerate Cargo.lock after version bump
-        run: cargo generate-lockfile
+      # Bump only acari's own entry. Regenerating the whole lockfile would pull
+      # dependency versions that main's checks never ran against.
+      - name: Update acari's version in Cargo.lock
+        run: cargo update --workspace
+
+      # The license inventory names acari's own version; dependencies are unchanged.
+      - name: Update acari's version in the license inventory
+        env:
+          V: ${{ steps.version-check.outputs.version }}
+        run: |
+          sed -i -E "s|^- \[acari [^]]+\]|- [acari $V]|" THIRD-PARTY-LICENSES.md
+          grep -q "^- \[acari $V\]" THIRD-PARTY-LICENSES.md
 
       - name: Create release PR via gh CLI
         env:
@@ -74,7 +84,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add CHANGELOG.md Cargo.toml Cargo.lock
+          git add CHANGELOG.md Cargo.toml Cargo.lock THIRD-PARTY-LICENSES.md
           git commit -m "chore(release): prepare for v$V"
 
           git push origin HEAD:"$BRANCH"
