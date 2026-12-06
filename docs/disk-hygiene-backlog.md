@@ -22,7 +22,7 @@ a scan. Cleanup previews are the default; worktree removal never uses force.
 
 ## Implementation and evidence
 
-- `src/infrastructure/cleaner.rs`, `src/application/check.rs` and
+- `src/infrastructure/cleaner/`, `src/application/check.rs` and
   `src/infrastructure/changes.rs`: scoped permission retry, partial removal,
   read-only cache handling, state transactions and atomic replacement.
 - `src/ui/project.rs` now takes its config destination explicitly. Both

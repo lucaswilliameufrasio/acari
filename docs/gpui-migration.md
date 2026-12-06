@@ -1,6 +1,6 @@
 # Desktop GPUI migration: behavior to preserve
 
-The existing implementation in `src/ui/desktop.rs` remains the active desktop
+The existing implementation in `src/ui/desktop/` remains the active desktop
 interface until its replacement has been verified. A successful GPUI build or
 component render alone does not establish parity. An opt-in read-only slice is
 available via `cargo run --features gpui-kit --example acari-gpui-preview -- <path>`.
