@@ -214,6 +214,10 @@ cleanup_old_binary() {
 
 install_bin "${TMP_DIR}/acari" "${BIN_DIR}/acari"
 install_bin "${TMP_DIR}/headless_cleaner" "${BIN_DIR}/headless_cleaner"
+# Older release tags embed the desktop app in acari.
+if [ -f "${TMP_DIR}/acari-desktop" ]; then
+  install_bin "${TMP_DIR}/acari-desktop" "${BIN_DIR}/acari-desktop"
+fi
 
 echo "Installed binaries to: ${BIN_DIR}"
 

@@ -20,3 +20,9 @@ install-updater = false
 include = ["THIRD-PARTY-LICENSES.md"]
 # Allow hand-edits to CI files (pinned SHAs, permission scoping) and to wix/main.wxs (Start Menu shortcut)
 allow-dirty = ["ci", "msi"]
+
+[dist.dependencies.apt]
+libfontconfig1-dev = "*"
+libxcb1-dev = "*"
+libxkbcommon-dev = "*"
+libxkbcommon-x11-dev = "*"

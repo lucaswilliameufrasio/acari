@@ -14,23 +14,17 @@ path-guid = "E1BAC401-6423-48D0-BFCA-98A1FE4C96CF"
 license = false
 eula = false
 
-[[example]]
-name = "acari-gpui-preview"
-path = "examples/gpui_preview.rs"
-required-features = ["gpui-kit"]
-
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
 dirs = "7.0.0"
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-gpui-kit = { version = "0.12.0", optional = true }
+gpui-kit = "0.12.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 jwalk = "0.9.0"
 ratatui = "0.30.2"
 rayon = "1.12.0"
-rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 thiserror = "2.0.21"
@@ -44,13 +38,10 @@ libc = "0.2.191"
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
-egui_kittest = { version = "0.38.0", features = ["wgpu", "snapshot"] }
+gpui-kit = { version = "0.12.0", features = ["test-support"] }
 predicates = "3.1.4"
 
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
 lto = "thin"
-
-[features]
-gpui-kit = ["dep:gpui-kit"]

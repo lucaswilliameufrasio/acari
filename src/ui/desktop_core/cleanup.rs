@@ -1,23 +1,134 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, atomic::AtomicBool};
-
-use eframe::egui;
 
 use crate::application::cleaner::{self, CleanMode};
 use crate::application::commands::prepare_targets;
 use crate::config::target_config;
 use crate::domain::{AppEvent, CleanTarget};
+use crate::i18n::localized_format;
 
-use super::DesktopApp;
+use super::DesktopCore;
 
-impl DesktopApp {
-    pub(super) fn start_target_scan(&mut self) {
+impl DesktopCore {
+    pub(in crate::ui) fn cleanup_row_selectable(&self, index: usize) -> bool {
+        !self.cleaning()
+            && self.targets.get(index).is_some_and(|(target, ..)| {
+                cleanup_target_selectable(
+                    target,
+                    self.target_scan_done,
+                    self.target_scan_busy,
+                    scan_target_is_incomplete(target, &self.incomplete_scan_targets),
+                )
+            })
+    }
+
+    pub(in crate::ui) fn visible_targets(&self) -> Vec<usize> {
+        let mut visible: Vec<_> = (0..self.targets.len())
+            .filter(|&index| {
+                super::cleanup_screen::cleanup_matches(&self.targets[index], &self.cleanup_search)
+            })
+            .collect();
+        if self.cleanup_sort_by_size {
+            visible.sort_by_key(|&index| std::cmp::Reverse(self.targets[index].1));
+        } else {
+            visible.sort_by_key(|&index| self.targets[index].0.name.to_lowercase());
+        }
+        visible
+    }
+
+    pub(in crate::ui) fn toggle_target(&mut self, index: usize) {
+        if self.cleanup_row_selectable(index) {
+            self.targets[index].3 = !self.targets[index].3;
+        }
+    }
+
+    pub(in crate::ui) fn select_visible_targets(&mut self, select: bool) {
+        if self.cleaning() {
+            return;
+        }
+        for index in self.visible_targets() {
+            if !select
+                || (self.cleanup_row_selectable(index)
+                    && !requires_individual_confirmation(&self.targets[index].0))
+            {
+                self.targets[index].3 = select;
+            }
+        }
+    }
+
+    pub(in crate::ui) fn selection_summary(&self) -> (usize, u64) {
+        self.targets
+            .iter()
+            .filter(|row| row.3)
+            .fold((0, 0), |(count, bytes), row| {
+                (count + 1, bytes.saturating_add(row.1))
+            })
+    }
+
+    pub(in crate::ui) fn can_review(&self) -> bool {
+        self.target_scan_done
+            && !self.target_scan_busy
+            && !self.cleaning()
+            && self.targets.iter().any(|row| row.3)
+    }
+
+    pub(in crate::ui) fn review_cleanup(&mut self) {
+        if self.can_review() {
+            self.confirmation_snapshot = Some(self.selected_target_snapshot());
+            self.confirm_clean = true;
+        }
+    }
+
+    pub(in crate::ui) fn dismiss_confirmation(&mut self) {
+        self.confirmation_snapshot = None;
+        self.confirm_clean = false;
+    }
+
+    pub(in crate::ui) fn cancel_target_scan(&mut self) {
+        if let Some(cancel) = &self.target_scan_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.cleanup_status = self.text(
+                "Cancelando verificação; uma consulta de sistema em andamento pode concluir antes da interrupção…",
+                "Cancelling scan; an in-progress system query may finish first…",
+            ).into();
+        }
+    }
+
+    pub(in crate::ui) fn cancel_cleanup(&mut self) {
+        if let Some(cancel) = &self.clean_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.cleanup_status = self
+                .text(
+                    "Cancelando limpeza… itens já removidos não podem ser restaurados.",
+                    "Cancelling cleanup… items already removed cannot be restored.",
+                )
+                .into();
+        }
+    }
+
+    pub(in crate::ui) fn start_target_scan(&mut self) {
+        if self.target_scan_busy || self.cleaning() {
+            return;
+        }
         self.cleanup_errors.clear();
-        let config = target_config::load_config();
+        let config = target_config::load_config_at(&self.config_path);
         let targets = prepare_targets(&[], &[], &config.custom_targets);
+        self.preview_targets(targets, config.scan.io_priority);
+    }
+
+    pub(super) fn preview_targets(
+        &mut self,
+        targets: Vec<CleanTarget>,
+        priority: target_config::IoPriority,
+    ) {
+        let lang = self.language;
         if targets.is_empty() {
-            self.cleanup_status = "Nenhum alvo configurado.".into();
+            self.invalidate_target_scan();
+            self.cleanup_status =
+                crate::i18n::msg::s("Nenhum alvo configurado.", "No targets configured.", lang)
+                    .into();
             return;
         }
         // Cleanup execution removes everything under each selected target;
@@ -27,7 +138,7 @@ impl DesktopApp {
         let (_, rx, _) = crate::application::commands::start_scan_cancellable(
             targets.clone(),
             Vec::new(),
-            config.scan.io_priority,
+            priority,
             false,
             Arc::clone(&cancel),
         );
@@ -55,16 +166,12 @@ impl DesktopApp {
         self.target_scan_busy = true;
         self.confirm_clean = false;
         self.confirmation_snapshot = None;
-        self.cleanup_status = "Verificando alvos…".into();
+        self.cleanup_status =
+            crate::i18n::msg::s("Verificando alvos…", "Scanning targets…", lang).into();
     }
 
-    pub(super) fn poll_target_events(&mut self, ctx: &egui::Context) {
-        if self.target_scan_busy || self.clean_rx.is_some() {
-            // Tokio workers send through an unbounded channel; keep the UI
-            // repainting while a worker is active so progress and disconnect
-            // recovery are observed even if no further event arrives.
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
+    pub(in crate::ui) fn poll_target_events(&mut self) {
+        let lang = self.language;
         if let Some(rx) = &mut self.target_rx {
             while let Ok(event) = rx.try_recv() {
                 match event {
@@ -111,13 +218,16 @@ impl DesktopApp {
                         });
                         self.target_scan_done = !cancelled;
                         self.cleanup_status = if cancelled {
-                            "Verificação cancelada; execute um novo scan para habilitar a limpeza."
+                            crate::i18n::msg::s("Verificação cancelada; execute um novo scan para habilitar a limpeza.", "Scan cancelled; scan again to enable cleanup.", lang)
                                 .into()
                         } else if self.incomplete_scan_targets.is_empty() {
-                            "Verificação concluída.".into()
+                            crate::i18n::msg::s("Verificação concluída.", "Scan complete.", lang)
+                                .into()
                         } else {
-                            format!(
+                            localized_format!(
+                                lang,
                                 "Verificação incompleta para {} alvo(s); eles não poderão ser limpos até uma nova verificação bem-sucedida.",
+                                "Incomplete scan for {} target(s); they cannot be cleaned until a successful scan.",
                                 self.incomplete_scan_targets.len()
                             )
                         };
@@ -130,18 +240,51 @@ impl DesktopApp {
                 }
             }
         }
-        if self.target_rx.as_ref().is_some_and(|rx| rx.is_closed()) && self.target_scan_busy {
+        if self
+            .target_rx
+            .as_ref()
+            .is_some_and(|rx| rx.is_closed() && rx.is_empty())
+            && self.target_scan_busy
+        {
             self.target_rx = None;
             self.target_scan_cancel = None;
             self.target_scan_progress.clear();
             self.target_scan_busy = false;
             self.target_scan_done = false;
-            self.cleanup_status =
-                "A verificação foi interrompida antes de concluir; execute-a novamente.".into();
+            self.cleanup_status = crate::i18n::msg::s(
+                "A verificação foi interrompida antes de concluir; execute-a novamente.",
+                "The scan was interrupted before completion; scan again.",
+                lang,
+            )
+            .into();
         }
         if let Some(rx) = &mut self.clean_rx {
             while let Ok(event) = rx.try_recv() {
                 match event {
+                    AppEvent::CleaningProgress {
+                        target_name,
+                        completed_targets,
+                        total_targets,
+                        ..
+                    } if !self
+                        .clean_cancel
+                        .as_ref()
+                        .is_some_and(|cancel| cancel.load(Ordering::Relaxed)) =>
+                    {
+                        self.cleanup_status = if self.dry_run {
+                            localized_format!(
+                                lang,
+                                "Simulando… {completed_targets}/{total_targets} · {target_name}",
+                                "Simulating… {completed_targets}/{total_targets} · {target_name}"
+                            )
+                        } else {
+                            localized_format!(
+                                lang,
+                                "Limpando… {completed_targets}/{total_targets} · {target_name}",
+                                "Cleaning… {completed_targets}/{total_targets} · {target_name}"
+                            )
+                        };
+                    }
                     AppEvent::CleaningFinished {
                         reclaimed_bytes,
                         errors,
@@ -153,46 +296,64 @@ impl DesktopApp {
                             && self.targets.iter().any(|(target, _, _, selected)| {
                                 *selected && !target.has_measured_cleanup()
                             }) {
-                            format!(
+                            localized_format!(
+                                lang,
                                 "Operação concluída; tamanho removido não medido. Erros: {errors}{}.",
-                                if cancelled { " (cancelada)" } else { "" }
+                                "Operation finished; removed size not measured. Errors: {errors}{}.",
+                                if cancelled {
+                                    crate::i18n::msg::s(" (cancelada)", " (cancelled)", lang)
+                                } else {
+                                    ""
+                                }
                             )
                         } else {
-                            format!(
+                            localized_format!(
+                                lang,
                                 "{}{}; {} erros{}.",
+                                "{}{}; {} errors{}.",
                                 if self.dry_run {
-                                    "Simulação — estimativa (não é promessa de espaço livre): "
+                                    crate::i18n::msg::s(
+                                        "Simulação — estimativa (não é promessa de espaço livre): ",
+                                        "Simulation — estimate (not guaranteed free space): ",
+                                        lang,
+                                    )
                                 } else {
-                                    "Limpeza — removidos (tamanho lógico): "
+                                    crate::i18n::msg::s(
+                                        "Limpeza — removidos (tamanho lógico): ",
+                                        "Cleanup — removed (logical size): ",
+                                        lang,
+                                    )
                                 },
                                 crate::domain::format_bytes(reclaimed_bytes),
                                 errors,
-                                if cancelled { " (cancelada)" } else { "" }
+                                if cancelled {
+                                    crate::i18n::msg::s(" (cancelada)", " (cancelled)", lang)
+                                } else {
+                                    ""
+                                }
                             )
                         };
-                        let volumes = crate::i18n::msg::volume_free_changes(
-                            crate::i18n::Language::Portuguese,
-                            &volume_free_changes,
-                        );
+                        let volumes =
+                            crate::i18n::msg::volume_free_changes(lang, &volume_free_changes);
                         if !volumes.is_empty() {
                             self.cleanup_status.push_str(&format!(" {volumes}."));
                         }
                         if !self.dry_run {
-                            let estimate: u64 = self
-                                .targets
-                                .iter()
-                                .filter(|(_, _, _, selected)| *selected)
-                                .map(|(_, bytes, _, _)| *bytes)
-                                .sum();
+                            let (_, estimate) = self.selection_summary();
                             if estimate > 0 {
-                                self.cleanup_status.push_str(&format!(
+                                self.cleanup_status.push_str(&localized_format!(
+                                    lang,
                                     " Estimativa inicial: {}.",
+                                    " Initial estimate: {}.",
                                     crate::domain::format_bytes(estimate)
                                 ));
                             }
                             self.invalidate_target_scan();
-                            self.cleanup_status
-                                .push_str(" Verifique os alvos novamente antes de outra limpeza.");
+                            self.cleanup_status.push_str(crate::i18n::msg::s(
+                                " Verifique os alvos novamente antes de outra limpeza.",
+                                " Scan targets again before another cleanup.",
+                                lang,
+                            ));
                         }
                         self.clean_rx = None;
                         self.clean_cancel = None;
@@ -238,11 +399,8 @@ impl DesktopApp {
             self.clean_cancel = None;
             self.invalidate_target_scan();
             self.cleanup_status =
-                "A limpeza foi interrompida antes de concluir; verifique o estado dos alvos e execute uma nova verificação."
+                crate::i18n::msg::s("A limpeza foi interrompida antes de concluir; verifique o estado dos alvos e execute uma nova verificação.", "Cleanup was interrupted before completion; check the targets and run a new scan.", lang)
                     .into();
-        }
-        if self.target_scan_busy || self.clean_rx.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -253,7 +411,7 @@ impl DesktopApp {
         }
     }
 
-    pub(super) fn selected_target_snapshot(&self) -> (Vec<(CleanTarget, PathBuf)>, bool) {
+    pub(in crate::ui) fn selected_target_snapshot(&self) -> (Vec<(CleanTarget, PathBuf)>, bool) {
         let mut targets = self
             .targets
             .iter()
@@ -270,19 +428,31 @@ impl DesktopApp {
         (targets, self.dry_run)
     }
 
-    pub(super) fn begin_clean(&mut self) {
+    pub(in crate::ui) fn begin_clean(&mut self) {
+        let lang = self.language;
+        if self.cleaning() {
+            return;
+        }
         if self.confirmation_snapshot.as_ref() != Some(&self.selected_target_snapshot()) {
             self.confirm_clean = false;
             self.confirmation_snapshot = None;
-            self.cleanup_status =
-                "A seleção ou o modo de execução mudou; revise e confirme novamente.".into();
+            self.cleanup_status = crate::i18n::msg::s(
+                "A seleção ou o modo de execução mudou; revise e confirme novamente.",
+                "The selection or execution mode changed; review and confirm again.",
+                lang,
+            )
+            .into();
             return;
         }
         if !self.target_scan_done || self.target_scan_busy {
             self.confirm_clean = false;
             self.confirmation_snapshot = None;
-            self.cleanup_status =
-                "Verifique os alvos novamente antes de confirmar a limpeza.".into();
+            self.cleanup_status = crate::i18n::msg::s(
+                "Verifique os alvos novamente antes de confirmar a limpeza.",
+                "Scan targets again before confirming cleanup.",
+                lang,
+            )
+            .into();
             return;
         }
         let selected_rows: Vec<_> = self
@@ -294,7 +464,7 @@ impl DesktopApp {
             !desktop_cleanup_supported(target)
                 || scan_target_is_incomplete(target, &self.incomplete_scan_targets)
         }) {
-            self.cleanup_status = "A seleção contém alvos incompatíveis ou com verificação incompleta; revise-a antes de continuar.".into();
+            self.cleanup_status = crate::i18n::msg::s("A seleção contém alvos incompatíveis ou com verificação incompleta; revise-a antes de continuar.", "The selection includes unsupported or incompletely scanned targets; review it before continuing.", lang).into();
             self.confirm_clean = false;
             self.confirmation_snapshot = None;
             return;
@@ -304,7 +474,12 @@ impl DesktopApp {
             .map(|(target, bytes, files, _)| (target.clone(), *bytes, *files))
             .collect();
         if selected.is_empty() {
-            self.cleanup_status = "Selecione um alvo compatível com a limpeza desktop.".into();
+            self.cleanup_status = crate::i18n::msg::s(
+                "Selecione um alvo compatível com a limpeza desktop.",
+                "Select a target supported by desktop cleanup.",
+                lang,
+            )
+            .into();
             self.confirm_clean = false;
             self.confirmation_snapshot = None;
             return;
@@ -314,7 +489,7 @@ impl DesktopApp {
                 .iter()
                 .any(|(other, _, _)| cleanup_targets_overlap(target, other))
         }) {
-            self.cleanup_status = "Há caminhos sobrepostos na seleção; execute esses alvos individualmente para evitar prévias e resultados duplicados.".into();
+            self.cleanup_status = crate::i18n::msg::s("Há caminhos sobrepostos na seleção; execute esses alvos individualmente para evitar prévias e resultados duplicados.", "Selected paths overlap; run these targets individually to avoid duplicate estimates and results.", lang).into();
             self.confirm_clean = false;
             self.confirmation_snapshot = None;
             return;
@@ -324,8 +499,12 @@ impl DesktopApp {
             .filter(|(target, _, _)| requires_individual_confirmation(target))
             .count();
         if special_count > 0 && (special_count != 1 || selected.len() != 1) {
-            self.cleanup_status =
-                "Alvos perigosos/comando devem ser executados individualmente.".into();
+            self.cleanup_status = crate::i18n::msg::s(
+                "Alvos perigosos/comando devem ser executados individualmente.",
+                "Special targets must be run individually.",
+                lang,
+            )
+            .into();
             self.confirm_clean = false;
             self.confirmation_snapshot = None;
             return;
@@ -348,26 +527,30 @@ impl DesktopApp {
         self.confirm_clean = false;
         self.confirmation_snapshot = None;
         self.cleanup_status = if self.dry_run {
-            "Executando simulação…"
+            crate::i18n::msg::s("Executando simulação…", "Running simulation…", lang)
         } else {
-            "Limpando…"
+            crate::i18n::msg::s("Limpando…", "Cleaning…", lang)
         }
         .into();
     }
 }
 
-pub(super) fn target_matches_scan_result(target: &CleanTarget, name: &str, path: &str) -> bool {
+pub(in crate::ui) fn target_matches_scan_result(
+    target: &CleanTarget,
+    name: &str,
+    path: &str,
+) -> bool {
     target.name == name && target.resolved_path().to_string_lossy() == path
 }
 
-pub(super) fn scan_target_is_incomplete(
+pub(in crate::ui) fn scan_target_is_incomplete(
     target: &CleanTarget,
     incomplete: &HashSet<String>,
 ) -> bool {
     incomplete.contains(&target.resolved_path().to_string_lossy().into_owned())
 }
 
-pub(super) fn cleanup_target_selectable(
+pub(in crate::ui) fn cleanup_target_selectable(
     target: &CleanTarget,
     scan_done: bool,
     scan_busy: bool,
@@ -376,7 +559,7 @@ pub(super) fn cleanup_target_selectable(
     scan_done && !scan_busy && desktop_cleanup_supported(target) && !scan_incomplete
 }
 
-pub(super) fn cleanup_targets_overlap(left: &CleanTarget, right: &CleanTarget) -> bool {
+pub(in crate::ui) fn cleanup_targets_overlap(left: &CleanTarget, right: &CleanTarget) -> bool {
     if left.is_command() || right.is_command() {
         return false;
     }
@@ -436,7 +619,7 @@ fn normalize_overlap_path(path: &std::path::Path) -> PathBuf {
     normalized
 }
 
-pub(super) fn requires_individual_confirmation(target: &CleanTarget) -> bool {
+pub(in crate::ui) fn requires_individual_confirmation(target: &CleanTarget) -> bool {
     target.is_dangerous() || target.is_command() || target.is_custom()
 }
 
@@ -444,7 +627,7 @@ pub(super) fn requires_individual_confirmation(target: &CleanTarget) -> bool {
 /// Only exact, non-privileged built-in Docker operations are supported. The
 /// builder operation is dispatched natively by the cleaner, never via its
 /// legacy shell-wrapper definition.
-pub(super) fn desktop_cleanup_supported(target: &CleanTarget) -> bool {
+pub(in crate::ui) fn desktop_cleanup_supported(target: &CleanTarget) -> bool {
     if !target.is_command() {
         return !target.requires_sudo;
     }

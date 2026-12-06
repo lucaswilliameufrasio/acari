@@ -1,146 +1,4 @@
-use crate::config::target_config;
-use eframe::egui;
-#[test]
-fn desktop_pages_and_cleanup_modal_render_without_starting_work() {
-    let context = egui::Context::default();
-    super::configure_desktop_style(&context);
-    let mut app = super::DesktopApp {
-        project_config: target_config::TargetConfig::default(),
-        ..Default::default()
-    };
-    for (page, confirm_clean) in [
-        (super::Page::Disk, false),
-        (super::Page::Cleanup, false),
-        (super::Page::Cleanup, true),
-        (super::Page::Projects, false),
-    ] {
-        app.page = page;
-        app.confirm_clean = confirm_clean;
-        let mut output = context.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::Vec2::new(760.0, 520.0),
-                )),
-                ..Default::default()
-            },
-            |ui| app.draw_ui(ui),
-        );
-        assert!(!output.shapes.is_empty());
-        output.textures_delta.clear();
-        assert!(app.rx.is_none());
-        assert!(app.target_rx.is_none());
-        assert!(app.clean_rx.is_none());
-    }
-}
-
-#[test]
-fn project_roots_page_renders_empty_and_configured_states_without_starting_work() {
-    let context = egui::Context::default();
-    #[cfg(target_os = "macos")]
-    let root = tempfile::tempdir_in("/tmp").unwrap();
-    #[cfg(not(target_os = "macos"))]
-    let root = tempfile::tempdir().unwrap();
-    let mut app = super::DesktopApp {
-        project_config: target_config::TargetConfig::default(),
-        page: super::Page::Projects,
-        ..Default::default()
-    };
-    for configured in [false, true] {
-        if configured {
-            app.project_config
-                .add_project_root(root.path().to_str().unwrap())
-                .unwrap();
-        }
-        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| app.draw_project_roots(ui));
-        });
-        assert!(!output.shapes.is_empty());
-        output.textures_delta.clear();
-        assert!(app.rx.is_none());
-        assert!(app.target_rx.is_none());
-        assert!(app.clean_rx.is_none());
-    }
-    app.save_project_root("/", true);
-    assert!(app.project_root_status.contains("Não foi possível salvar"));
-    // The valid root added above remains, but the rejected system root does not.
-    assert_eq!(app.project_config.project_scan.roots.len(), 1);
-}
-
-#[test]
-fn desktop_style_and_chart_rendering_work_at_small_and_large_sizes() {
-    let context = eframe::egui::Context::default();
-    super::configure_desktop_style(&context);
-    assert!(context.global_style().spacing.interact_size.y >= 32.0);
-    let child = DiskNode {
-        name: "Um nome muito longo para caber no bloco do gráfico".repeat(3),
-        path: PathBuf::from("root/item"),
-        bytes: 1024,
-        allocated_bytes: 2048,
-        is_dir: false,
-        children: vec![],
-    };
-    for size in [
-        eframe::egui::Vec2::new(760.0, 520.0),
-        eframe::egui::Vec2::new(1120.0, 760.0),
-    ] {
-        for chart in [
-            super::ChartStyle::Treemap,
-            super::ChartStyle::Bars,
-            super::ChartStyle::Sunburst,
-        ] {
-            let mut output = context.run_ui(
-                eframe::egui::RawInput {
-                    screen_rect: Some(eframe::egui::Rect::from_min_size(
-                        eframe::egui::Pos2::ZERO,
-                        size,
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    eframe::egui::CentralPanel::default().show(ui, |ui| {
-                        let rect = ui.available_rect_before_wrap();
-                        let mut navigate = None;
-                        let mut selection = Some(child.path.clone());
-                        let children = [&child];
-                        match chart {
-                            super::ChartStyle::Treemap => super::charts::draw_treemap(
-                                ui,
-                                &children,
-                                rect,
-                                &Some(child.path.clone()),
-                                &mut navigate,
-                                &mut selection,
-                                false,
-                            ),
-                            super::ChartStyle::Bars => super::charts::draw_bars(
-                                ui,
-                                &children,
-                                rect,
-                                &None,
-                                &mut navigate,
-                                &mut selection,
-                                false,
-                            ),
-                            super::ChartStyle::Sunburst => super::charts::draw_sunburst(
-                                ui,
-                                &children,
-                                rect,
-                                &None,
-                                &mut navigate,
-                                &mut selection,
-                                false,
-                            ),
-                        }
-                        assert!(navigate.is_none());
-                    });
-                },
-            );
-            assert!(!output.shapes.is_empty());
-            output.textures_delta.clear();
-        }
-    }
-}
+use super::charts::ChartRect;
 use super::charts::{node_bytes, squarified_layout, visible_children};
 use super::cleanup::{
     cleanup_target_selectable, cleanup_targets_overlap, desktop_cleanup_supported,
@@ -151,8 +9,8 @@ use super::cleanup_screen::cleanup_metrics_label;
 use super::cleanup_screen::cleanup_scope_label;
 use super::disk::{apply_breadcrumb_navigation, indices_for_path};
 use crate::domain::{CleanTarget, TargetOrigin};
+use crate::i18n::Language::Portuguese;
 use crate::infrastructure::disk_scan::DiskNode;
-use eframe::egui::{Pos2, Rect};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -255,17 +113,20 @@ fn cleanup_metric_labels_distinguish_command_estimates_from_file_counts() {
         command: &["example", "clean"],
         ..CleanTarget::default()
     };
-    assert!(cleanup_metrics_label(&command, 1024, 2, false).contains("estimativa"));
-    assert!(cleanup_metrics_label(&command, 1024, 2, false).contains("2 itens"));
-    assert!(cleanup_metrics_label(&command, 0, 0, false).contains("estimativa válida: 0 bytes"));
-    assert!(cleanup_metrics_label(&command, 0, 0, true).contains("indisponível"));
+    assert!(cleanup_metrics_label(&command, 1024, 2, false, Portuguese).contains("estimativa"));
+    assert!(cleanup_metrics_label(&command, 1024, 2, false, Portuguese).contains("2 itens"));
+    assert!(
+        cleanup_metrics_label(&command, 0, 0, false, Portuguese)
+            .contains("estimativa válida: 0 bytes")
+    );
+    assert!(cleanup_metrics_label(&command, 0, 0, true, Portuguese).contains("indisponível"));
 
     let snapshots = CleanTarget {
         name: "Time Machine Local Snapshots".into(),
         command: &["tmutil", "thinlocalsnapshots"],
         ..CleanTarget::default()
     };
-    let snapshot_estimate = cleanup_metrics_label(&snapshots, 10_000_000_000, 2, false);
+    let snapshot_estimate = cleanup_metrics_label(&snapshots, 10_000_000_000, 2, false, Portuguese);
     assert!(snapshot_estimate.contains("indicativa"));
     assert!(snapshot_estimate.contains("máx. solicitado"));
     assert!(snapshot_estimate.contains("2 snapshots"));
@@ -275,7 +136,7 @@ fn cleanup_metric_labels_distinguish_command_estimates_from_file_counts() {
         command: &["sudo", "apt", "autoremove", "-y"],
         ..CleanTarget::default()
     };
-    let apt_estimate = cleanup_metrics_label(&apt, 20_000_000, 2, false);
+    let apt_estimate = cleanup_metrics_label(&apt, 20_000_000, 2, false, Portuguese);
     assert!(apt_estimate.contains("estimativa aproximada"));
     assert!(apt_estimate.contains("2 pacotes"));
 
@@ -284,7 +145,7 @@ fn cleanup_metric_labels_distinguish_command_estimates_from_file_counts() {
         command: &["sudo", "journalctl", "--vacuum-size=100M"],
         ..CleanTarget::default()
     };
-    let journal_estimate = cleanup_metrics_label(&journal, 500_000_000, 1, false);
+    let journal_estimate = cleanup_metrics_label(&journal, 500_000_000, 1, false, Portuguese);
     assert!(journal_estimate.contains("máxima indicativa"));
     assert!(journal_estimate.contains("arquivados apenas"));
 
@@ -293,17 +154,20 @@ fn cleanup_metric_labels_distinguish_command_estimates_from_file_counts() {
         command: &["xcrun", "simctl", "erase", "all"],
         ..CleanTarget::default()
     };
-    let simulator_estimate = cleanup_metrics_label(&simulators, 200_000_000, 20, false);
+    let simulator_estimate = cleanup_metrics_label(&simulators, 200_000_000, 20, false, Portuguese);
     assert!(simulator_estimate.contains("dados encontrados"));
     assert!(simulator_estimate.contains("liberação real pode variar"));
     assert!(simulator_estimate.contains("20 arquivos"));
 
+    let temp = tempfile::tempdir().unwrap();
     let files = CleanTarget {
-        path: "/tmp/cache".into(),
+        path: temp.path().join("cache").display().to_string().into(),
         ..CleanTarget::default()
     };
-    assert!(cleanup_metrics_label(&files, 1024, 2, false).contains("2 arquivos"));
-    assert!(cleanup_metrics_label(&files, 1024, 2, true).contains("estimativa parcial"));
+    assert!(cleanup_metrics_label(&files, 1024, 2, false, Portuguese).contains("2 arquivos"));
+    assert!(
+        cleanup_metrics_label(&files, 1024, 2, true, Portuguese).contains("estimativa parcial")
+    );
 }
 
 #[test]
@@ -432,11 +296,11 @@ fn overlapping_file_targets_are_rejected_before_cleanup_worker_starts() {
         description: "test child".into(),
         ..CleanTarget::default()
     };
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         targets: vec![(parent_target, 10, 1, true), (child_target, 5, 1, true)],
         target_scan_done: true,
         confirm_clean: true,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
     app.confirmation_snapshot = Some(app.selected_target_snapshot());
 
@@ -473,9 +337,9 @@ fn cleanup_scope_label_explains_root_deletion_and_symlink_handling() {
         ..CleanTarget::default()
     };
 
-    assert!(cleanup_scope_label(&whole_directory).contains("pasta raiz"));
-    assert!(cleanup_scope_label(&link_target).contains("destino será preservado"));
-    let metrics = cleanup_metrics_label(&link_target, 0, 0, false);
+    assert!(cleanup_scope_label(&whole_directory, Portuguese).contains("pasta raiz"));
+    assert!(cleanup_scope_label(&link_target, Portuguese).contains("destino será preservado"));
+    let metrics = cleanup_metrics_label(&link_target, 0, 0, false, Portuguese);
     assert!(metrics.contains("1 link simbólico"));
     assert!(metrics.contains("destino preservado"));
 }
@@ -509,14 +373,14 @@ fn cleanup_target_overlap_resolves_symlinked_parents_for_missing_paths() {
 fn disconnected_target_scan_does_not_mark_scan_complete() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     drop(tx);
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         target_rx: Some(rx),
         target_scan_busy: true,
         target_scan_done: false,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
 
-    app.poll_target_events(&eframe::egui::Context::default());
+    app.poll_target_events();
 
     assert!(!app.target_scan_busy);
     assert!(!app.target_scan_done);
@@ -529,15 +393,15 @@ fn cancelled_target_scan_does_not_mark_partial_preview_complete() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tx.send(crate::domain::AppEvent::ScanFinished).unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         target_rx: Some(rx),
         target_scan_cancel: Some(cancel),
         target_scan_busy: true,
         target_scan_done: false,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
 
-    app.poll_target_events(&eframe::egui::Context::default());
+    app.poll_target_events();
 
     assert!(!app.target_scan_busy);
     assert!(!app.target_scan_done);
@@ -549,14 +413,14 @@ fn cancelled_target_scan_does_not_mark_partial_preview_complete() {
 fn disconnected_target_scan_recovers_without_marking_preview_complete() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     drop(tx);
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         target_rx: Some(rx),
         target_scan_busy: true,
         target_scan_done: false,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
 
-    app.poll_target_events(&eframe::egui::Context::default());
+    app.poll_target_events();
 
     assert!(!app.target_scan_busy);
     assert!(!app.target_scan_done);
@@ -584,7 +448,7 @@ fn target_scan_progress_updates_only_matching_target_identity() {
         files_scanned: 500,
     })
     .unwrap();
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         targets: vec![
             (target, 0, 0, false),
             (other, 0, 0, false),
@@ -592,10 +456,10 @@ fn target_scan_progress_updates_only_matching_target_identity() {
         ],
         target_rx: Some(rx),
         target_scan_busy: true,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
 
-    app.poll_target_events(&eframe::egui::Context::default());
+    app.poll_target_events();
 
     assert_eq!(app.targets[0].1, 0);
     assert_eq!(app.targets[0].2, 0);
@@ -612,10 +476,10 @@ fn cleanup_requires_fresh_complete_scan_even_if_confirmation_is_open() {
         path: "/tmp/acari-cache".into(),
         ..CleanTarget::default()
     };
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         targets: vec![(target.clone(), 10, 1, true)],
         confirm_clean: true,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
     app.confirmation_snapshot = Some(app.selected_target_snapshot());
 
@@ -647,11 +511,11 @@ fn changing_selection_or_dry_run_invalidates_confirmation() {
         path: "/tmp/acari-second-cache".into(),
         ..CleanTarget::default()
     };
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         targets: vec![(first, 10, 1, true), (second, 20, 2, false)],
         target_scan_done: true,
         confirm_clean: true,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
     app.confirmation_snapshot = Some(app.selected_target_snapshot());
 
@@ -686,11 +550,11 @@ fn special_target_cannot_start_as_part_of_batch_cleanup() {
         origin: TargetOrigin::Custom,
         ..CleanTarget::default()
     };
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         targets: vec![(ordinary, 0, 0, true), (custom, 0, 0, true)],
         target_scan_done: true,
         confirm_clean: true,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
     app.confirmation_snapshot = Some(app.selected_target_snapshot());
 
@@ -713,11 +577,11 @@ fn modified_privileged_target_is_disabled_and_rejected_before_worker_start() {
     assert!(!desktop_cleanup_supported(&target));
     assert!(!cleanup_target_selectable(&target, true, false, false));
 
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         targets: vec![(target, 100, 1, true)],
         target_scan_done: true,
         confirm_clean: true,
-        ..super::DesktopApp::default()
+        ..fixture()
     };
     app.confirmation_snapshot = Some(app.selected_target_snapshot());
 
@@ -754,7 +618,7 @@ fn cleanup_completion_keeps_error_detail_and_partial_cancel_state() {
         }],
     })
     .unwrap();
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         clean_rx: Some(rx),
         cleanup_status: "Limpando…".into(),
         target_scan_done: true,
@@ -768,10 +632,10 @@ fn cleanup_completion_keeps_error_detail_and_partial_cancel_state() {
             1,
             true,
         )],
-        ..super::DesktopApp::default()
+        ..fixture()
     };
 
-    app.poll_target_events(&eframe::egui::Context::default());
+    app.poll_target_events();
 
     assert!(app.cleanup_status.contains("cancelada"));
     assert!(app.cleanup_status.contains("1 erros"));
@@ -805,15 +669,15 @@ fn dry_run_completion_preserves_preview_and_selection() {
         path: "/tmp/acari-dry-run-cache".into(),
         ..CleanTarget::default()
     };
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         clean_rx: Some(rx),
         dry_run: true,
         target_scan_done: true,
         targets: vec![(target, 12, 1, true)],
-        ..super::DesktopApp::default()
+        ..fixture()
     };
 
-    app.poll_target_events(&eframe::egui::Context::default());
+    app.poll_target_events();
 
     assert!(app.target_scan_done);
     assert!(app.targets[0].3);
@@ -825,15 +689,15 @@ fn dry_run_completion_preserves_preview_and_selection() {
 fn disconnected_cleanup_worker_releases_ui_and_reports_incomplete_result() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     drop(tx);
-    let mut app = super::DesktopApp {
+    let mut app = super::DesktopCore {
         clean_rx: Some(rx),
         clean_cancel: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
             false,
         ))),
-        ..super::DesktopApp::default()
+        ..fixture()
     };
 
-    app.poll_target_events(&eframe::egui::Context::default());
+    app.poll_target_events();
 
     assert!(app.clean_rx.is_none());
     assert!(app.clean_cancel.is_none());
@@ -892,7 +756,7 @@ fn desktop_allows_builtin_builder_prune_but_not_custom_shell_commands() {
 
 #[test]
 fn squarified_layout_preserves_area_proportions_and_skips_zeroes() {
-    let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 200.0));
+    let bounds = ChartRect::new(0.0, 0.0, 400.0, 200.0);
     let boxes = squarified_layout(bounds, &[60, 30, 10, 0]);
     assert_eq!(boxes.len(), 3);
     let areas: Vec<_> = boxes.iter().map(|(_, rect)| rect.area()).collect();
@@ -905,6 +769,141 @@ fn squarified_layout_preserves_area_proportions_and_skips_zeroes() {
 
 #[test]
 fn squarified_layout_handles_empty_weights() {
-    let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 80.0));
+    let bounds = ChartRect::new(0.0, 0.0, 100.0, 80.0);
     assert!(squarified_layout(bounds, &[0, 0]).is_empty());
+}
+
+fn fixture() -> super::DesktopCore {
+    super::DesktopCore::new(Default::default(), String::new(), Vec::new())
+}
+
+fn wait_for_worker(core: &mut super::DesktopCore) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while core.busy() {
+        core.poll();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn disk_worker_reads_fixture_reports_progress_and_supports_navigation() {
+    let temp = tempfile::tempdir().unwrap();
+    // The scan reports canonical paths; on macOS the temp dir is under a
+    // symlink (/var -> /private/var).
+    let root = temp.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("item.txt");
+    std::fs::write(&file, b"fixture").unwrap();
+    let mut core = fixture();
+    core.path = root.display().to_string();
+    core.start_scan();
+    wait_for_worker(&mut core);
+
+    assert!(core.error.is_none(), "{:?}", core.error);
+    assert_eq!(core.tree.as_ref().unwrap().bytes, 7);
+    assert!(core.progress.entries >= 1);
+    core.select_node(nested.clone());
+    assert_eq!(core.current_node().unwrap().path, nested);
+    core.select_node(file.clone());
+    assert_eq!(core.selected.as_ref(), Some(&file));
+    assert_eq!(core.breadcrumbs(), ["nested"]);
+    core.up();
+    assert!(core.breadcrumbs().is_empty());
+    assert_eq!(std::fs::read(file).unwrap(), b"fixture");
+}
+
+#[test]
+fn failed_disconnected_and_cancelled_scans_do_not_show_success() {
+    for result in [Some("falha"), Some("scan cancelled"), None] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(error) = result {
+            tx.send(super::Message::Finished(Err(error.into())))
+                .unwrap();
+        }
+        drop(tx);
+        let mut core = fixture();
+        core.rx = Some(rx);
+        core.poll_scan();
+        assert!(core.error.is_some());
+        assert!(core.tree.is_none());
+        assert!(!core.scanning_disk());
+    }
+    let mut core = fixture();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    core.cancel = Some(cancel.clone());
+    core.cancel_scan();
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    core.cancel_workers();
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_worker_dry_run_then_real_cleanup_only_touches_the_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    let file = cache.join("sample.bin");
+    std::fs::write(&file, b"fixture").unwrap();
+    let target = CleanTarget {
+        name: "Fixture cache".into(),
+        path: cache.display().to_string().into(),
+        ..CleanTarget::default()
+    };
+    let mut core = fixture();
+    core.preview_targets(
+        vec![target],
+        crate::config::target_config::IoPriority::Normal,
+    );
+    wait_for_worker(&mut core);
+    assert!(core.target_scan_done, "{}", core.cleanup_status);
+    assert_eq!(core.targets[0].1, 7);
+    core.toggle_target(0);
+    core.dry_run = true;
+    core.review_cleanup();
+    core.begin_clean();
+    assert!(core.cleaning());
+    wait_for_worker(&mut core);
+    assert_eq!(std::fs::read(&file).unwrap(), b"fixture");
+    assert!(core.target_scan_done && core.targets[0].3);
+
+    core.dry_run = false;
+    core.review_cleanup();
+    core.begin_clean();
+    assert!(core.cleaning());
+    wait_for_worker(&mut core);
+    assert!(cache.is_dir());
+    assert!(!file.exists());
+    assert!(!core.target_scan_done && !core.targets[0].3);
+}
+
+#[test]
+fn command_cleanup_does_not_report_an_unmeasured_size_as_zero() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(crate::domain::AppEvent::CleaningFinished {
+        cleaned_targets: 1,
+        reclaimed_bytes: 0,
+        errors: 0,
+        cancelled: false,
+        volume_free_changes: vec![],
+    })
+    .unwrap();
+    let command = CleanTarget {
+        command: &["example", "clean"],
+        ..CleanTarget::default()
+    };
+    let mut core = fixture();
+    core.language = crate::i18n::Language::English;
+    core.targets = vec![(command, 0, 0, true)];
+    core.target_scan_done = true;
+    core.clean_rx = Some(rx);
+    core.poll();
+    assert!(core.cleanup_status.contains("removed size not measured"));
+    assert!(!core.cleanup_status.contains("0 bytes"));
+    assert!(!core.can_review());
 }

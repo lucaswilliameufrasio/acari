@@ -148,6 +148,11 @@ cd acari
 cargo run --release
 ```
 
+Building on Linux also compiles the desktop app, which needs the font, XCB and
+XKB development packages (`libfontconfig1-dev`, `libxcb1-dev`,
+`libxkbcommon-dev` and `libxkbcommon-x11-dev` on Debian/Ubuntu). The built
+`acari` command itself does not load them; only `acari-desktop` does.
+
 ### Upgrade
 
 There is no built-in self-updater (`install-updater = false`). The custom
@@ -348,19 +353,25 @@ Launch the TUI (interactive mode):
 acari
 ```
 
-Launch the desktop disk analyzer and cleanup UI:
+Launch the GPUI desktop disk analyzer and cleanup UI:
 
 ```bash
 acari --desktop
 ```
 
-The desktop UI can inspect a mounted volume or selected folder with a
-read-only treemap, and can scan/clean configured file targets. Cleanup previews report per-target scan progress and can be cancelled. A target
+The desktop UI can inspect a mounted volume or selected folder in read-only
+mode, with a treemap, bars, sunburst or paginated list. Switch between apparent
+and allocated size, filter items, or configure opt-in project roots. Cleanup
+previews report per-target scan progress and can be cancelled. A target
 with an incomplete scan or unavailable command estimate cannot be selected;
 zero valid estimates are shown separately from failed estimates. After any real
 cleanup attempt, the preview expires and a new scan is required before another
 cleanup. Batch selections with overlapping paths are rejected. Symlink cleanup
 removes the link itself and never follows its destination.
+
+The CLI (including headless mode), TUI and MCP server run without graphical
+libraries. On Linux, running the `acari-desktop` binary requires
+`libxcb1`, `libxkbcommon0` and `libxkbcommon-x11-0` (Debian/Ubuntu package names).
 
 Navigate the interface using your keyboard:
 
@@ -376,9 +387,10 @@ Navigate the interface using your keyboard:
 
 #### Desktop app in the application menu
 
-`acari desktop` opens the same window as `acari --desktop`. To start it like
-any other app, add a launcher that points at the installed binary (preview
-first, then `--apply`):
+`acari desktop` and `acari --desktop` start `acari-desktop` (or
+`acari-desktop.exe` on Windows) from the directory containing `acari`.
+Keep the two binaries together when installing manually. To start the app
+from the application menu, add a launcher (preview first, then `--apply`):
 
 ```bash
 acari desktop install           # shows the files it would write
@@ -392,8 +404,8 @@ acari desktop uninstall --apply # removes only files acari created
 | Linux | `~/.local/share/applications/acari.desktop` and the icon theme (`$XDG_DATA_HOME` when set) |
 | Windows | Start Menu shortcut `Acarí` |
 
-The launcher runs the binary it was installed from, so upgrading `acari`
-upgrades the app; after moving the binary, run the install again. Files that
+The launcher runs the installed `acari --desktop`; upgrade both binaries
+together and reinstall the launcher if you move them. Files that
 exist but were not written by acari are never replaced or removed.
 
 Releases also publish desktop packages that need no terminal:
@@ -401,9 +413,9 @@ Releases also publish desktop packages that need no terminal:
 | System | Package |
 |---|---|
 | macOS | `acari-vX.Y.Z-<target>.dmg`: drag `Acari.app` to Applications. The app is not signed by Apple; on first launch, right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine /Applications/Acari.app`). |
-| Debian/Ubuntu | `acari_X.Y.Z_<arch>.deb`: `sudo apt install ./acari_X.Y.Z_amd64.deb` (puts `acari` in `/usr/bin` and the app in the menu) |
+| Debian/Ubuntu | `acari_X.Y.Z_<arch>.deb`: `sudo apt install ./acari_X.Y.Z_amd64.deb` (puts both binaries in `/usr/bin` and the app in the menu) |
 | Other Linux | `acari-vX.Y.Z-<target>.AppImage`: `chmod +x` and run it; without arguments it opens the desktop app, with arguments it is the CLI |
-| Windows | `acari-x86_64-pc-windows-msvc.msi`: installs `acari.exe`, adds it to `PATH` and creates the Start Menu shortcut |
+| Windows | `acari-x86_64-pc-windows-msvc.msi`: installs both executables side by side, adds their directory to `PATH` and creates a Start Menu shortcut for `acari.exe --desktop` |
 
 Run headless scan:
 
@@ -571,7 +583,8 @@ if ($expected -eq $actual) { "OK" } else { "MISMATCH" }
 
 Acarí uses a strictly layered architecture tailored for Text User Interfaces, ensuring the UI never blocks and the OS-specific quirks remain isolated.
 
-* **UI (`src/ui`)**: the Ratatui TUI (`ui/app`), the egui desktop app (`ui/desktop`) and project-root screens.
+* **UI (`src/ui`)**: the Ratatui TUI (`ui/app`), the GPUI desktop (`ui/gpui`),
+  its toolkit-independent state and workflows (`ui/desktop_core`), and project-root screens.
 * **Application (`src/application`)**: Orchestration modules (`scanner`, `cleaner`, `headless`, `commands`) and `mpsc` state management.
 * **Domain (`src/domain`)**: Core data structures (`CleanTarget`, `ScanResult`) and target composition (`targets`, `custom_targets`).
 * **Infrastructure (`src/infrastructure`)**: OS-specific file system operations, `jwalk` integration, and Docker socket queries.

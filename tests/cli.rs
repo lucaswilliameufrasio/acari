@@ -51,6 +51,30 @@ fn headless_bin_with_unknown_target_shows_message() {
         ));
 }
 
+#[cfg(unix)]
+#[test]
+fn desktop_commands_require_the_sibling_and_forward_its_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cli = temp.path().join("acari");
+    fs::copy(env!("CARGO_BIN_EXE_acari"), &cli).unwrap();
+    for arg in ["--desktop", "desktop"] {
+        Command::new(&cli)
+            .arg(arg)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("install or reinstall acari"));
+    }
+
+    let desktop = temp.path().join("acari-desktop");
+    fs::write(&desktop, "#!/bin/sh\nexit 37\n").unwrap();
+    fs::set_permissions(&desktop, fs::Permissions::from_mode(0o755)).unwrap();
+    for arg in ["--desktop", "desktop"] {
+        Command::new(&cli).arg(arg).assert().code(37);
+    }
+}
+
 #[test]
 fn headless_scan_path_scans_custom_directory() {
     let temp = safe_scan_tempdir();

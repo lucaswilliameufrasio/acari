@@ -1,11 +1,44 @@
 use anyhow::Context;
 
+pub(super) fn launch_desktop() -> anyhow::Result<()> {
+    // `acari` may be reached through a symlink (a package manager's bin
+    // directory): look next to the link first, then next to its target.
+    let exe = std::env::current_exe()?;
+    let mut desktop = acari::application::launcher::desktop_sibling(&exe);
+    if !desktop.is_file()
+        && let Ok(real) = exe.canonicalize()
+    {
+        desktop = acari::application::launcher::desktop_sibling(&real);
+    }
+    let failed = || {
+        format!(
+            "could not launch {}; install or reinstall acari with the desktop app",
+            desktop.display()
+        )
+    };
+    // On Unix the desktop app replaces this process: same PID, signals and
+    // exit status, so launchers and session managers see the GUI itself.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(&desktop).exec();
+        Err(error).with_context(failed)
+    }
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(&desktop)
+            .status()
+            .with_context(failed)?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
 pub(super) fn desktop_command(action: Option<&acari::config::DesktopAction>) -> anyhow::Result<()> {
     use acari::application::launcher::{self, Platform, Roots};
     use acari::config::DesktopAction;
 
     let (apply, remove) = match action {
-        None => return acari::ui::desktop::run_desktop(),
+        None => return launch_desktop(),
         Some(DesktopAction::Package { out }) => return desktop_package(out),
         Some(DesktopAction::Install { apply }) => (*apply, false),
         Some(DesktopAction::Uninstall { apply }) => (*apply, true),
@@ -14,6 +47,18 @@ pub(super) fn desktop_command(action: Option<&acari::config::DesktopAction>) -> 
     let roots = Roots::detect(platform)?;
     // The launcher points at the real binary, not a symlink that may move.
     let exe = launcher_target(std::env::current_exe()?.canonicalize()?);
+    if !remove {
+        // A launcher is useless without the desktop app next to the CLI (an
+        // AppImage carries both inside).
+        let cli = std::env::current_exe()?.canonicalize()?;
+        let desktop = launcher::desktop_sibling(&cli);
+        if std::env::var_os("APPIMAGE").is_none() && !desktop.is_file() {
+            anyhow::bail!(
+                "{} is missing; install or reinstall acari with the desktop app",
+                desktop.display()
+            );
+        }
+    }
     let plan = launcher::plan(platform, &roots, &launcher::Launch::Installed(exe.clone()))?;
     let verb = if remove { "Remove" } else { "Write" };
     for file in &plan.files {

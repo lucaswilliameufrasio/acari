@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build the desktop packages of one release target around an already built
-# acari binary: a .dmg on macOS, a .deb and an AppImage on Linux. Windows
-# gets its MSI from cargo-dist (wix/main.wxs).
+# Build desktop packages around an already built acari and acari-desktop:
+# a .dmg on macOS, a .deb and an AppImage on Linux. Windows gets its MSI
+# from cargo-dist (wix/main.wxs).
 #
 # Usage: scripts/package-desktop.sh <target-triple> <acari-binary> <version> <out-dir>
 #
-# The binary must run on this machine: it lays out the package itself with
-# `acari desktop package`, so the launcher files match `acari desktop install`.
+# Both binaries must be in the same directory. The CLI must run on this machine:
+# `acari desktop package` lays out the package with matching launcher files.
 # Linux downloads appimagetool 1.9.1 and the AppImage runtime and checks
 # their pinned SHA-256; APPIMAGETOOL and APPIMAGE_RUNTIME override them.
 # PACKAGES=deb or PACKAGES=appimage builds only one Linux format.
@@ -20,6 +20,12 @@ target="$1"
 binary="$2"
 version="${3#v}"
 out="$4"
+
+desktop="$(dirname "$binary")/acari-desktop"
+if [ ! -f "$desktop" ] || [ ! -x "$desktop" ]; then
+  echo "missing executable $desktop; build or install acari with the desktop app" >&2
+  exit 1
+fi
 
 case "$version" in
   ''|*[!0-9A-Za-z.+~-]*)
@@ -88,8 +94,8 @@ Section: utils
 Priority: optional
 Architecture: $arch
 Maintainer: Lucas Eufrasio <lucaswilliameufrasio@users.noreply.github.com>
-Depends: libc6 (>= 2.35), libgcc-s1
-Recommends: libegl1, libxkbcommon0, libwayland-client0 | libx11-6
+Depends: libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libegl1, libwayland-client0 | libx11-6
 Homepage: https://github.com/lucaswilliameufrasio/acari
 Description: find out what fills your disk and clean it safely
  Acari explains where disk space went and cleans regenerable caches and
