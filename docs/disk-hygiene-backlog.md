@@ -19,6 +19,11 @@ Order of delivery and acceptance:
    doctor; conservative DEV/MERGED/STALE worktree lifecycle; pnpm, CoreSimulator, Gradle,
    Android SDK, inactive agent temporary files, offline SQLite and Docker/OrbStack actions;
    seven-day recurrence findings; bundled, installable agent prevention skill.
+   *Delivered:* `guide --diff`, `check [PATH]`, `guide --free`, `doctor`, `worktrees`,
+   `maintain` (pnpm, simulators, Gradle, Android SDK, agent temp files, SQLite,
+   Docker/Podman, VM inventory), recurring findings and `acari skill install`.
+   OrbStack machines are listed but never deleted: its delete command can stop a
+   running machine.
 
 Acceptance includes temporary Git worktrees, read-only Go cache and partial failure fixtures,
 history replay, booted simulator protection and sub-second MCP metadata responses during

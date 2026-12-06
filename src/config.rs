@@ -82,6 +82,11 @@ pub enum Commands {
         #[arg(long)]
         apply: bool,
     },
+    /// Open the desktop app, or add it to the system's application menu.
+    Desktop {
+        #[command(subcommand)]
+        action: Option<DesktopAction>,
+    },
     /// Install the bundled disk-hygiene skill for coding agents.
     Skill {
         #[command(subcommand)]
@@ -219,6 +224,30 @@ pub struct AutomationArgs {
     pub home: Option<std::path::PathBuf>,
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DesktopAction {
+    /// Add Acarí to the application menu (Launchpad/~/Applications, the
+    /// desktop's app list, or the Start Menu), launching this binary.
+    Install {
+        /// Write the files shown in the preview.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Remove the launcher created by `acari desktop install`.
+    Uninstall {
+        /// Remove the files shown in the preview.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Lay out a release package (Acari.app, or a /usr tree) around this
+    /// binary in an empty folder; used by scripts/package-desktop.sh.
+    #[command(hide = true)]
+    Package {
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]

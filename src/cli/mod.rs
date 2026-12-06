@@ -2,6 +2,7 @@ use acari::config::{Cli, Commands, SkillAction};
 use acari::i18n::Language;
 use anyhow::{Context, Result};
 
+mod desktop;
 mod disk;
 mod history;
 mod project;
@@ -32,6 +33,7 @@ pub(super) async fn dispatch(cli: &Cli, lang: Language) -> Result<()> {
             days,
             apply,
         }) => acari::application::maintenance::run(*target, item.as_deref(), *days, *apply),
+        Some(Commands::Desktop { action }) => desktop::desktop_command(action.as_ref()),
         Some(Commands::Skill {
             action: SkillAction::Install { global, apply, .. },
         }) => setup::install_skill(*global, *apply),

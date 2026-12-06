@@ -12,6 +12,7 @@ mod guide_tools;
 mod history;
 mod maintenance;
 mod protocol;
+mod resources;
 mod schemas;
 mod tools;
 

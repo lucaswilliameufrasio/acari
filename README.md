@@ -49,8 +49,10 @@ System cleanup requiring administrator privileges is report-only; Acarí does no
 
 ### Headless cleanup and space checks
 
-`acari clean --targets "Go Build Cache" "NPM Cache" --json` previews the
-targets in order. Add `--apply` for actual cleanup. Per target, `failed_paths`
+`acari clean --targets "Go Build Cache" "NPM Cache"` previews the targets in
+order as a table: the logical size found, the logical size removed and the
+measured change in free space, each named for what it measures. `--json`
+prints the same run as one JSON document. Add `--apply` for actual cleanup. Per target, `failed_paths`
 lists the first 20 affected paths in traversal order. Use `failed_paths_total`
 for the full count; `failed_paths_truncated` indicates whether paths were
 omitted. `failed_bytes` includes all measurable affected bytes.
@@ -334,6 +336,10 @@ registers it for you; manually it is just `acari mcp` as a stdio server.
 | `delete_build_dir` | delete one build folder (`path`, e.g. `target/` next to `Cargo.toml`) or up to 50 (`paths`) inside home: **dry run by default**. With `paths`, invalid or overlapping folders go to `refused`, the rest proceed, and each volume is measured once for the whole batch (`volume_free_changes`). |
 | `cleanup_history` | recent cleanups |
 
+Resources (read without running a tool): `acari://history` holds the last 100
+cleanup events and `acari://report` the last saved `disk_guide` report with
+its age. Every tool declares an `outputSchema` for its structured result.
+
 ### Usage
 
 Launch the TUI (interactive mode):
@@ -355,6 +361,7 @@ zero valid estimates are shown separately from failed estimates. After any real
 cleanup attempt, the preview expires and a new scan is required before another
 cleanup. Batch selections with overlapping paths are rejected. Symlink cleanup
 removes the link itself and never follows its destination.
+
 Navigate the interface using your keyboard:
 
 * `<Space>`: Toggle selection of a junk category.
@@ -366,6 +373,37 @@ Navigate the interface using your keyboard:
 * `/`: Start an interactive search/filter by name.
 * `d`: Toggle dry-run mode.
 * `q` or `<Esc>`: Exit the application gracefully.
+
+#### Desktop app in the application menu
+
+`acari desktop` opens the same window as `acari --desktop`. To start it like
+any other app, add a launcher that points at the installed binary (preview
+first, then `--apply`):
+
+```bash
+acari desktop install           # shows the files it would write
+acari desktop install --apply   # adds "Acarí" to the menu
+acari desktop uninstall --apply # removes only files acari created
+```
+
+| System | Where the launcher goes |
+|---|---|
+| macOS | `~/Applications/Acari.app` (Launchpad, Spotlight, Dock) |
+| Linux | `~/.local/share/applications/acari.desktop` and the icon theme (`$XDG_DATA_HOME` when set) |
+| Windows | Start Menu shortcut `Acarí` |
+
+The launcher runs the binary it was installed from, so upgrading `acari`
+upgrades the app; after moving the binary, run the install again. Files that
+exist but were not written by acari are never replaced or removed.
+
+Releases also publish desktop packages that need no terminal:
+
+| System | Package |
+|---|---|
+| macOS | `acari-vX.Y.Z-<target>.dmg`: drag `Acari.app` to Applications. The app is not signed by Apple; on first launch, right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine /Applications/Acari.app`). |
+| Debian/Ubuntu | `acari_X.Y.Z_<arch>.deb`: `sudo apt install ./acari_X.Y.Z_amd64.deb` (puts `acari` in `/usr/bin` and the app in the menu) |
+| Other Linux | `acari-vX.Y.Z-<target>.AppImage`: `chmod +x` and run it; without arguments it opens the desktop app, with arguments it is the CLI |
+| Windows | `acari-x86_64-pc-windows-msvc.msi`: installs `acari.exe`, adds it to `PATH` and creates the Start Menu shortcut |
 
 Run headless scan:
 
