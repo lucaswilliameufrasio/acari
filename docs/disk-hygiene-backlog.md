@@ -10,7 +10,11 @@ Order of delivery and acceptance:
    verify installer receipt ownership/version.
 2. **Improvements:** explain coverage and inaccessible bytes; compare estimated and measured
    cleanup; evaluate Rune against the desktop path selection, scan, cancel and navigation
-   journey on Linux and macOS.
+   journey on Linux and macOS. *Delivered:* `guide` reports partial coverage, the gap
+   relative to the scan roots and each denied path; every cleanup surface reports the
+   estimate (`estimated_logical_bytes`) next to the measured volume change
+   (`volume_free_change_bytes`); GPUI was chosen over Rune
+   ([ADR 004](adr/004-gpui-for-the-desktop-app.md)).
 3. **Features:** comparable guide diffs; per-volume checks; space-recovery goals; installation
    doctor; conservative DEV/MERGED/STALE worktree lifecycle; pnpm, CoreSimulator, Gradle,
    Android SDK, inactive agent temporary files, offline SQLite and Docker/OrbStack actions;

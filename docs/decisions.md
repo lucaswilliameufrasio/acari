@@ -17,3 +17,9 @@
 - Context: Directory walks on the rayon global pool can saturate it and make jwalk abort silently, under-counting scan results.
 - Decision: Use a dedicated rayon `ThreadPool` per scan (`RayonExistingPool`, `busy_timeout: None`), sized by I/O priority; keep concurrency between targets on OS threads via `std::thread::scope`.
 - Consequences: Correct, deterministic results and faster scans (~22.9s vs ~27s); see `docs/adr/003-dedicated-rayon-pool-for-directory-traversal.md`.
+
+## ADR 004: GPUI for the Desktop App
+- Date: December 6, 2026
+- Context: Two read-only prototypes (GPUI via `gpui-kit`, Rune) covered the same scan, navigation and cancellation journey.
+- Decision: Migrate the desktop interface to GPUI; drop the Rune evaluation.
+- Consequences: egui stays active until every journey reaches verified parity; see `docs/adr/004-gpui-for-the-desktop-app.md`.
