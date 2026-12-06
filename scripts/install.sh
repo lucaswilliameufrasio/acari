@@ -84,6 +84,7 @@ case "$OS" in
   Linux)
     case "$ARCH" in
       x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
+      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
       *)
         echo "Unsupported Linux architecture: $ARCH" >&2
         exit 1
@@ -91,8 +92,13 @@ case "$OS" in
     esac
     ;;
   Darwin)
+    # A shell running under Rosetta reports x86_64 on Apple silicon.
+    if [ "$ARCH" = "x86_64" ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]; then
+      ARCH="arm64"
+    fi
     case "$ARCH" in
       arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
+      x86_64) TARGET="x86_64-apple-darwin" ;;
       *)
         echo "Unsupported macOS architecture: $ARCH" >&2
         exit 1

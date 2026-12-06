@@ -109,9 +109,9 @@ that can silently consume gigabytes:
 | Platform | Release binary | Status |
 |---|---|---|
 | macOS (Apple silicon) | `aarch64-apple-darwin` | Supported |
+| macOS (Intel) | `x86_64-apple-darwin` | Supported from the next release |
 | Linux x86_64 / arm64 (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | Supported |
 | Windows x86_64 | `x86_64-pc-windows-msvc` | Experimental |
-| macOS (Intel) | none | Build from source |
 
 On Windows the scanner, TUI, desktop app, `guide` and `check` are built and
 covered by the test suite. Reminders (`acari setup reminders`) need launchd or

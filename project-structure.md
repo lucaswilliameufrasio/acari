@@ -15,7 +15,9 @@ This standard mirrors a boundary model adapted from backend services (`ui -> app
 │   ├── application/
 │   ├── domain/
 │   ├── infrastructure/
-│   └── config/
+│   ├── config/
+│   └── bin/
+│       └── headless_cleaner.rs
 ├── tests/
 ├── docs/
 ├── target/
