@@ -208,6 +208,9 @@ impl Server {
             "initialize" => Ok(initialize_result(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "resources/list" => Ok(super::resources::list()),
+            "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
+            "resources/read" => super::resources::read(&params),
             "tools/call" => Ok(self.call_tool(
                 &params,
                 flags.get(&id.to_string()).cloned().unwrap_or_default(),
@@ -267,7 +270,10 @@ fn initialize_result(params: &Value) -> Value {
     };
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "listChanged": false, "subscribe": false },
+        },
         "serverInfo": {
             "name": "acari",
             "title": "Acarí",

@@ -48,6 +48,9 @@ enum Message {
 pub fn run_desktop() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_title("Acarí")
+            .with_app_id(crate::application::launcher::APP_ID)
+            .with_icon(std::sync::Arc::new(window_icon()))
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
@@ -61,6 +64,13 @@ pub fn run_desktop() -> anyhow::Result<()> {
         }),
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))
+}
+
+/// The bundled logo; a decoding failure falls back to the default icon
+/// rather than preventing the window from opening.
+fn window_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(crate::application::launcher::ICON_PNG_256)
+        .unwrap_or_default()
 }
 
 fn configure_desktop_style(ctx: &egui::Context) {

@@ -309,13 +309,201 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
             json!({"schema_version":1,"dry_run":!options.apply,"free_before":before,"free_after":after,"missing_bytes":missing,"targets":results,"requires_admin":admin,"error":error,"exit_code":code})
         );
     } else {
-        println!("Free: {before} → {after} bytes; missing: {missing} bytes");
-        for row in results.iter().chain(&admin) {
-            println!("{row}");
-        }
+        print!(
+            "{}",
+            render_text(&TextReport {
+                dry_run: !options.apply,
+                goal,
+                before,
+                after,
+                missing,
+                results: &results,
+                admin: &admin,
+            })
+        );
         if let Some(error) = error {
             eprintln!("{error}");
         }
     }
     Ok(code)
+}
+
+struct TextReport<'a> {
+    dry_run: bool,
+    goal: Option<u64>,
+    before: u64,
+    after: u64,
+    missing: u64,
+    results: &'a [Value],
+    admin: &'a [Value],
+}
+
+/// The terminal view of a run: one row per target, each size named for what
+/// it measures. `--json` keeps the exact numbers.
+fn render_text(report: &TextReport) -> String {
+    use crate::domain::format::format_bytes;
+    use std::fmt::Write;
+
+    let bytes = |value: &Value| value.as_u64().map_or_else(|| "—".to_owned(), format_bytes);
+    let change = |value: &Value| match value.as_i64() {
+        Some(n) if n < 0 => format!("−{}", format_bytes(n.unsigned_abs())),
+        Some(n) => format!("+{}", format_bytes(n.unsigned_abs())),
+        None => "—".to_owned(),
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        if report.dry_run {
+            "Preview: nothing was deleted."
+        } else {
+            "Cleanup applied."
+        }
+    );
+    let _ = write!(
+        out,
+        "Free space: {} → {}",
+        format_bytes(report.before),
+        format_bytes(report.after)
+    );
+    match report.goal {
+        Some(goal) if report.missing > 0 => {
+            let _ = writeln!(
+                out,
+                " (goal {}, {} still missing)",
+                format_bytes(goal),
+                format_bytes(report.missing)
+            );
+        }
+        Some(goal) => {
+            let _ = writeln!(out, " (goal {} reached)", format_bytes(goal));
+        }
+        None => out.push('\n'),
+    }
+    let name_width = report
+        .results
+        .iter()
+        .filter_map(|row| row["target"].as_str())
+        .map(|name| name.chars().count())
+        .chain([6])
+        .max()
+        .unwrap_or(6);
+    if !report.results.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<name_width$}  {:>11}  {:>11}  {:>12}  Notes",
+            "Target", "Found", "Removed", "Free change"
+        );
+    }
+    for row in report.results {
+        let mut notes = Vec::new();
+        // One line per target: the full text stays in --json.
+        if let Some(error) = row["error"]
+            .as_str()
+            .and_then(|e| e.lines().find(|l| !l.trim().is_empty()))
+        {
+            notes.push(error.trim().to_owned());
+        }
+        let failed = row["failed_paths_total"].as_u64().unwrap_or(0);
+        if failed > 0 {
+            notes.push(format!(
+                "{failed} path(s) {}",
+                if report.dry_run {
+                    "likely not removable"
+                } else {
+                    "not removed"
+                }
+            ));
+        }
+        if let Some(details) = row["details"].as_str().and_then(|d| d.lines().next()) {
+            notes.push(details.trim().to_owned());
+        }
+        let _ = writeln!(
+            out,
+            "{:<name_width$}  {:>11}  {:>11}  {:>12}  {}",
+            row["target"].as_str().unwrap_or("?"),
+            bytes(&row["estimated_bytes"]),
+            if report.dry_run {
+                "—".to_owned()
+            } else {
+                bytes(&row["removed_logical_bytes"])
+            },
+            change(&row["volume_free_change_bytes"]),
+            notes.join("; ")
+        );
+    }
+    for row in report.admin {
+        let _ = writeln!(
+            out,
+            "Needs an administrator: {} ({})",
+            row["target"].as_str().unwrap_or("?"),
+            row["command"].as_str().unwrap_or("")
+        );
+    }
+    if !report.results.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nFound and Removed are logical file sizes; Free change is the measured change in free space."
+        );
+    }
+    if report.dry_run {
+        let _ = writeln!(out, "Pass --apply to clean.");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_names_each_size_and_omits_removal() {
+        let results = vec![json!({
+            "target": "NPM Cache", "estimated_bytes": 213_316_722_u64, "removed_logical_bytes": 0,
+            "volume_free_change_bytes": null, "error": null, "failed_paths_total": 2,
+        })];
+        let text = render_text(&TextReport {
+            dry_run: true,
+            goal: Some(10 << 30),
+            before: 5 << 30,
+            after: 5 << 30,
+            missing: 5 << 30,
+            results: &results,
+            admin: &[],
+        });
+        assert!(text.starts_with("Preview: nothing was deleted.\n"));
+        assert!(
+            text.contains("Free space: 5.00 GB → 5.00 GB (goal 10.00 GB, 5.00 GB still missing)")
+        );
+        assert!(text.contains("NPM Cache"));
+        assert!(text.contains("203.43 MB"), "{text}");
+        assert!(text.contains("2 path(s) likely not removable"));
+        assert!(text.contains("Pass --apply to clean."));
+        assert!(!text.contains("{\""), "no raw JSON: {text}");
+    }
+
+    #[test]
+    fn applied_run_shows_removed_and_signed_volume_change() {
+        let results = vec![json!({
+            "target": "Go Build Cache", "estimated_bytes": 2048, "removed_logical_bytes": 2048,
+            "volume_free_change_bytes": -512, "error": "partial cleanup\nsecond line", "failed_paths_total": 0,
+        })];
+        let admin = vec![json!({"target": "Snapshots", "command": "tmutil thinlocalsnapshots /"})];
+        let text = render_text(&TextReport {
+            dry_run: false,
+            goal: None,
+            before: 100,
+            after: 50,
+            missing: 0,
+            results: &results,
+            admin: &admin,
+        });
+        assert!(text.starts_with("Cleanup applied.\nFree space: 100 B → 50 B\n"));
+        assert!(text.contains("2.00 KB"));
+        assert!(text.contains("−512 B"));
+        assert!(text.contains("partial cleanup"));
+        assert!(!text.contains("second line"));
+        assert!(text.contains("Needs an administrator: Snapshots (tmutil thinlocalsnapshots /)"));
+        assert!(!text.contains("Pass --apply"));
+    }
 }

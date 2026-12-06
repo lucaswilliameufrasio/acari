@@ -175,14 +175,71 @@ jobs:
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
 
+  # Desktop packages (.dmg, .deb, AppImage) around the binaries built above;
+  # the Windows MSI comes from dist itself (wix/main.wxs). Hand-written: dist
+  # does not generate this job.
+  build-desktop-packages:
+    needs:
+      - plan
+      - build-local-artifacts
+    if: ${{ needs.plan.outputs.publishing == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the built binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: artifacts-build-local-${{ matrix.target }}
+          path: target/distrib/
+      - name: Unpack the binary
+        shell: bash
+        run: tar -xJf "target/distrib/acari-$TARGET.tar.xz" -C "$RUNNER_TEMP"
+      - name: Package (.dmg / .deb)
+        shell: bash
+        env:
+          PACKAGES: deb
+        run: scripts/package-desktop.sh "$TARGET" "$RUNNER_TEMP/acari-$TARGET/acari" "$TAG" packages
+      # The AppImage runtime only has a moving upstream tag: a changed checksum
+      # skips the AppImage instead of blocking the release.
+      - name: Package (AppImage)
+        if: ${{ contains(matrix.target, 'linux') }}
+        continue-on-error: true
+        shell: bash
+        env:
+          PACKAGES: appimage
+        run: scripts/package-desktop.sh "$TARGET" "$RUNNER_TEMP/acari-$TARGET/acari" "$TAG" packages
+      - name: Upload packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artifacts-desktop-${{ matrix.target }}
+          path: packages/*
+
   host:
     needs:
       - plan
       - build-local-artifacts
       - build-global-artifacts
+      - build-desktop-packages
     permissions:
       contents: write
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && (needs.build-desktop-packages.result == 'skipped' || needs.build-desktop-packages.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"

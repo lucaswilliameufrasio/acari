@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Acarí</title>
+  <defs>
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#12505A"/>
+      <stop offset="1" stop-color="#082129"/>
+    </linearGradient>
+    <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F2B24A"/>
+      <stop offset="1" stop-color="#B9651C"/>
+    </linearGradient>
+    <linearGradient id="fin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F6C46A"/>
+      <stop offset="1" stop-color="#C77A2A"/>
+    </linearGradient>
+    <clipPath id="body-clip">
+      <path id="body" d="M176 590 C176 500 270 438 410 428 C560 418 690 458 790 520 L790 572 C700 624 566 652 420 652 C282 652 176 640 176 590 Z"/>
+    </clipPath>
+  </defs>
+
+  <rect width="1024" height="1024" rx="224" fill="url(#water)"/>
+
+  <!-- sand line the fish clings to -->
+  <path d="M96 742 C300 712 724 712 928 742" fill="none" stroke="#2C7480" stroke-width="18" stroke-linecap="round" opacity="0.7"/>
+
+  <!-- bubbles: the cleaning -->
+  <g fill="none" stroke="#8FE3E0" stroke-width="14">
+    <circle cx="188" cy="300" r="34"/>
+    <circle cx="262" cy="214" r="22"/>
+    <circle cx="190" cy="168" r="14"/>
+  </g>
+
+  <!-- dorsal sail -->
+  <path d="M372 438 C384 340 432 268 512 244 C574 296 610 360 618 446 Z" fill="url(#fin)"/>
+  <g stroke="#9A5418" stroke-width="10" stroke-linecap="round" opacity="0.55">
+    <path d="M430 432 L470 290"/>
+    <path d="M494 432 L520 270"/>
+    <path d="M556 438 L566 318"/>
+  </g>
+
+  <!-- tail -->
+  <path d="M770 532 L902 432 C882 504 882 586 902 662 L770 566 Z" fill="url(#fin)"/>
+
+  <!-- pelvic and pectoral fins -->
+  <path d="M540 640 C548 690 590 716 636 716 C618 684 606 660 600 636 Z" fill="#C77A2A"/>
+  <path d="M292 630 C282 690 322 734 384 738 C372 696 362 660 356 626 Z" fill="#D88C34"/>
+
+  <!-- armored body -->
+  <use href="#body" fill="url(#skin)"/>
+  <g clip-path="url(#body-clip)" fill="none" stroke="#7A3A0E" stroke-width="12" stroke-linecap="round" opacity="0.5">
+    <path d="M370 420 C340 500 340 580 370 660"/>
+    <path d="M440 420 C410 500 410 580 440 660"/>
+    <path d="M510 420 C480 500 480 580 510 660"/>
+    <path d="M580 420 C550 500 550 580 580 660"/>
+    <path d="M650 430 C622 500 622 580 650 650"/>
+    <path d="M716 450 C692 510 692 570 716 630"/>
+    <path d="M330 548 L800 548" opacity="0.6"/>
+  </g>
+  <g fill="#7A3A0E" opacity="0.45">
+    <circle cx="410" cy="492" r="10"/>
+    <circle cx="478" cy="604" r="10"/>
+    <circle cx="548" cy="486" r="10"/>
+    <circle cx="616" cy="600" r="10"/>
+    <circle cx="684" cy="500" r="9"/>
+  </g>
+
+  <!-- head: eye, sucker mouth, barbel -->
+  <circle cx="276" cy="520" r="30" fill="#FFF6E5"/>
+  <circle cx="268" cy="522" r="16" fill="#1B1208"/>
+  <ellipse cx="206" cy="638" rx="46" ry="22" fill="#8C4614"/>
+  <path d="M182 620 C150 640 138 668 150 694" fill="none" stroke="#8C4614" stroke-width="10" stroke-linecap="round"/>
+</svg>

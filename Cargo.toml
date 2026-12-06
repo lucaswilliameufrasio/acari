@@ -5,7 +5,14 @@ edition = "2024"
 default-run = "acari"
 repository = "https://github.com/lucaswilliameufrasio/acari"
 authors = ["Lucas Eufrasio"]
+description = "Find out what is filling your disk and clean it safely"
 license = "MIT"
+
+[package.metadata.wix]
+upgrade-guid = "E1A52930-C15E-40B3-BFCA-0EB480C3A2AB"
+path-guid = "E1BAC401-6423-48D0-BFCA-98A1FE4C96CF"
+license = false
+eula = false
 
 [[example]]
 name = "acari-gpui-preview"

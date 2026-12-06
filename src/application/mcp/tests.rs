@@ -651,3 +651,45 @@ fn delete_build_dir_rejects_path_with_paths_and_oversized_batches() {
             .contains("empty")
     );
 }
+
+#[test]
+fn resources_list_and_read_cleanup_history() {
+    let server = Server::new(Language::English);
+    let init = call(
+        &server,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["resources"]["subscribe"],
+        false
+    );
+    let list = call(
+        &server,
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+    );
+    let uris: Vec<&str> = list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(uris, ["acari://history", "acari://report"]);
+    let read = call(
+        &server,
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"acari://history"}}"#,
+    );
+    let content = &read["result"]["contents"][0];
+    assert_eq!(content["mimeType"], "application/json");
+    let history: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
+    assert!(history["events"].is_array());
+    let missing = call(
+        &server,
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"acari://nope"}}"#,
+    );
+    assert_eq!(missing["error"]["code"], -32002);
+    let no_uri = call(
+        &server,
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{}}"#,
+    );
+    assert_eq!(no_uri["error"]["code"], -32602);
+}
