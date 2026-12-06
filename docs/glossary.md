@@ -10,7 +10,7 @@ A race condition where a resource is checked (e.g., `symlink_metadata`) and then
 
 **Example:** A file at `~/.cache/foo/temp.dat` is scanned as a regular file. Between the scan and the clean phase, an attacker replaces it with a symlink to `/etc/passwd`. If the cleaner follows the symlink, it deletes the target instead of the symlink.
 
-**Mitigation in acari:** `cleaner.rs` calls `safe_canonicalize()` on each entry before deletion, verifying the resolved path still lies within the target's root. If the path escapes, the entry is skipped with an error.
+**Mitigation in acari:** `src/infrastructure/cleaner/removal.rs` records the target's identity (file type, plus device and inode on Unix, read with `symlink_metadata`) when it resolves the path, and checks it again just before removal. If the entry was replaced, the target is refused with "target changed before cleanup". Inside the target, entries are read with `symlink_metadata` and a symlink is removed as a link, never followed. A symlinked target root is never removed recursively.
 
 ---
 
@@ -65,7 +65,7 @@ Resolving a path to its absolute, symlink-free form.
 
 **Example:** `canonicalize("/home/user/foo/../bar")` returns `/home/user/bar`.
 
-**Use in acari:** The `safe_canonicalize()` function in `cleaner.rs` resolves an entry's real path and checks that it starts with the target's canonical root. This prevents symlink-escap attacks during deletion.
+**Use in acari:** `canonicalize_cleanup_target()` in `src/infrastructure/cleaner/removal.rs` resolves the configured target path once, before cleanup, and keeps its identity to detect a later replacement (see TOCTOU).
 
 ---
 

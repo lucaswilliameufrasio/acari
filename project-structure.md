@@ -16,8 +16,6 @@ This standard mirrors a boundary model adapted from backend services (`ui -> app
 │   ├── domain/
 │   ├── infrastructure/
 │   └── config/
-├── bin/
-│   └── headless_cleaner.rs
 ├── tests/
 ├── docs/
 ├── target/
@@ -37,5 +35,6 @@ infrastructure -> domain
 Rules:
 - `domain` remains pure Rust.
 - `application` orchestrates background work and channels.
-- `ui` handles terminal concerns only.
+- `ui` handles presentation only: the TUI (`ui/app`), the egui desktop app
+  (`ui/desktop`) and the project-root screens.
 - `infrastructure` owns OS-specific behaviors.

@@ -1,6 +1,7 @@
 # 🐟 Acarí (Acari Cleaner)
 
 > A blazing-fast, fearless disk cleaner for macOS and Linux, built in Rust.
+> Windows builds are published as experimental (see [Platform support](#platform-support)).
 
 Standard disk analyzers often choke on macOS System Integrity Protection (SIP) errors or fail to estimate reclaimable Docker and APFS data. Acarí is built differently. It dives deep into user-owned cache directories, utilizing parallel traversal to find and purge dead cache and build artifacts while delegating runtime-owned cleanup to supported system commands.
 
@@ -102,6 +103,21 @@ that can silently consume gigabytes:
 | AI / tool managers | `Hugging Face Cache`, `Ollama Models`, `Mise Toolchains` (dangerous) |
 
 ## 🚀 Getting Started
+
+### Platform support
+
+| Platform | Release binary | Status |
+|---|---|---|
+| macOS (Apple silicon) | `aarch64-apple-darwin` | Supported |
+| Linux x86_64 / arm64 (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | Supported |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | Experimental |
+| macOS (Intel) | none | Build from source |
+
+On Windows the scanner, TUI, desktop app, `guide` and `check` are built and
+covered by the test suite. Reminders (`acari setup reminders`) need launchd or
+systemd and are not available. `clean --apply` and `ensure --apply` refuse file targets, because
+the inactivity check depends on `lsof`. Windows builds compile and run the test
+suite, but they are not exercised on real disks before a release.
 
 ### Prerequisites
 * [Rust toolchain](https://rustup.rs/) (1.96+)
@@ -517,7 +533,7 @@ if ($expected -eq $actual) { "OK" } else { "MISMATCH" }
 
 Acarí uses a strictly layered architecture tailored for Text User Interfaces, ensuring the UI never blocks and the OS-specific quirks remain isolated.
 
-* **UI (`src/ui`)**: Pure Ratatui components and event loop.
+* **UI (`src/ui`)**: the Ratatui TUI (`ui/app`), the egui desktop app (`ui/desktop`) and project-root screens.
 * **Application (`src/application`)**: Orchestration modules (`scanner`, `cleaner`, `headless`, `commands`) and `mpsc` state management.
 * **Domain (`src/domain`)**: Core data structures (`CleanTarget`, `ScanResult`) and target composition (`targets`, `custom_targets`).
 * **Infrastructure (`src/infrastructure`)**: OS-specific file system operations, `jwalk` integration, and Docker socket queries.

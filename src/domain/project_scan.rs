@@ -44,6 +44,15 @@ const BUILTIN_PATTERNS: &[&str] = &[
 
 const STOP_DIRS: &[&str] = &[".git", ".hg", ".svn"];
 
+/// A walker thread that panicked while holding the lock leaves the data intact
+/// (each update is a single push or insert), so keep the results it gathered
+/// instead of aborting the whole discovery.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A junk directory that lives under a `src/` tree is almost always source
 /// code (e.g. `src/bin`, `src/lib/build`, `src/packages`) and must never be
 /// flagged as deletable.
@@ -94,6 +103,9 @@ pub fn discover_junk_dirs_report(
     let excludes = excludes.to_vec();
 
     let discovered = Arc::new(Mutex::new(Vec::new()));
+    // Target paths are strings: a lossy conversion would point cleanup at a
+    // path that does not exist and report it as cleaned with zero bytes.
+    let non_utf8 = Arc::new(AtomicU64::new(0));
     let seen = Arc::new(Mutex::new(HashSet::<String>::new()));
     let patterns_arc = Arc::new(patterns);
     let excludes_arc = Arc::new(excludes);
@@ -113,7 +125,7 @@ pub fn discover_junk_dirs_report(
 
         eprintln!("[project-scan] scanning {}...", path.display());
 
-        let count_before = discovered.lock().unwrap().len();
+        let count_before = lock(&discovered).len();
         let d = Arc::clone(&discovered);
         let s = Arc::clone(&seen);
         let p = Arc::clone(&patterns_arc);
@@ -122,6 +134,7 @@ pub fn discover_junk_dirs_report(
         let root_str = path.to_string_lossy().to_string();
         let dir_counter = Arc::new(AtomicU64::new(0));
         let dc = Arc::clone(&dir_counter);
+        let skipped = Arc::clone(&non_utf8);
 
         let walker = WalkDir::new(&path)
             .follow_links(false)
@@ -132,7 +145,7 @@ pub fn discover_junk_dirs_report(
                     eprintln!(
                         "[project-scan] ...{} dirs, {} junk found",
                         n,
-                        d.lock().unwrap().len()
+                        lock(&d).len()
                     );
                 }
                 children.retain(|entry| {
@@ -145,17 +158,17 @@ pub fn discover_junk_dirs_report(
                             return false;
                         }
                         if !is_under_src(&e.path()) && p.iter().any(|pat| pat == &name) {
-                            if s.lock()
-                                .unwrap()
-                                .insert(e.path().to_string_lossy().to_string())
-                            {
-                                let full = e.path().to_string_lossy().to_string();
+                            let Some(full) = e.path().to_str().map(str::to_owned) else {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                return false;
+                            };
+                            if lock(&s).insert(full.clone()) {
                                 let rel = full
                                     .strip_prefix(&root_str)
                                     .and_then(|s| s.strip_prefix(std::path::MAIN_SEPARATOR))
                                     .unwrap_or(&full);
                                 let desc = format!("Project junk: {}", name);
-                                d.lock().unwrap().push(CleanTarget {
+                                lock(&d).push(CleanTarget {
                                     name: Cow::Owned(rel.to_string()),
                                     path: Cow::Owned(full),
                                     description: Cow::Owned(desc),
@@ -188,7 +201,7 @@ pub fn discover_junk_dirs_report(
             }
         }
 
-        let found = discovered.lock().unwrap().len() - count_before;
+        let found = lock(&discovered).len() - count_before;
         eprintln!(
             "[project-scan] {}: found {} junk dir(s)",
             path.display(),
@@ -196,10 +209,15 @@ pub fn discover_junk_dirs_report(
         );
     }
 
+    let non_utf8 = non_utf8.load(Ordering::Relaxed);
+    if non_utf8 > 0 {
+        eprintln!("[project-scan] skipped {non_utf8} junk dir(s) with a non-UTF-8 path");
+        errors = errors.saturating_add(non_utf8);
+    }
     if errors > 0 {
         eprintln!("[project-scan] incomplete discovery: {errors} error(s)");
     }
-    let mut targets = discovered.lock().unwrap().clone();
+    let mut targets = lock(&discovered).clone();
     let mut name_counts = std::collections::HashMap::new();
     for target in &targets {
         *name_counts
@@ -224,6 +242,20 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn junk_dirs_under_non_utf8_paths_are_skipped_and_counted() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let odd = root.path().join(std::ffi::OsStr::from_bytes(b"proj-\xff"));
+        fs::create_dir_all(odd.join("node_modules")).unwrap();
+        fs::create_dir(root.path().join("node_modules")).unwrap();
+        let report = discover_junk_dirs_report(&[root.path()], &[], false, &[]);
+        assert_eq!(report.targets.len(), 1);
+        assert_eq!(report.errors, 1);
+        assert!(!report.targets[0].path.contains('\u{FFFD}'));
+    }
 
     #[test]
     fn ambiguous_names_require_review_but_cargo_target_is_recognized() {
