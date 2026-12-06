@@ -1,5 +1,7 @@
 pub mod app;
+#[path = "gpui/mod.rs"]
 pub mod desktop;
+mod desktop_core;
 pub mod project;
 
 pub(crate) fn resolve_scroll(selected: usize, current: usize, visible: usize) -> usize {

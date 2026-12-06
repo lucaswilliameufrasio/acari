@@ -1,7 +1,3 @@
-// Cargo's unused dependency lint can miss a dependency used only by an example.
-#[cfg(feature = "gpui-kit")]
-use gpui_kit as _;
-
 pub mod application;
 pub mod config;
 pub mod domain;

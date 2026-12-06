@@ -109,9 +109,12 @@ impl Roots {
 pub enum Launch {
     /// The `acari` binary already installed at this path (`desktop install`).
     Installed(PathBuf),
-    /// A release package: this binary is copied into the package, and the
-    /// launcher finds it there (`/usr/bin/acari`, or inside `Acari.app`).
+    /// A release package: copy this CLI and its desktop sibling side by side.
     Packaged(PathBuf),
+}
+
+pub fn desktop_sibling(cli: &Path) -> PathBuf {
+    cli.with_file_name(format!("acari-desktop{}", std::env::consts::EXE_SUFFIX))
 }
 
 pub fn plan(platform: Platform, roots: &Roots, launch: &Launch) -> Result<Plan> {
@@ -133,6 +136,14 @@ fn copy_of(exe: &Path, path: PathBuf) -> Result<LauncherFile> {
         executable: true,
         marked: false,
     })
+}
+
+fn packaged_binaries(exe: &Path, bin_dir: &Path) -> Result<[LauncherFile; 2]> {
+    Ok([
+        copy_of(exe, bin_dir.join("acari"))?,
+        copy_of(&desktop_sibling(exe), bin_dir.join("acari-desktop"))
+            .context("install or reinstall acari with the desktop app")?,
+    ])
 }
 
 fn linux_plan(roots: &Roots, launch: &Launch) -> Result<Plan> {
@@ -191,7 +202,7 @@ fn linux_plan(roots: &Roots, launch: &Launch) -> Result<Plan> {
             .data
             .parent()
             .context("package data dir has no parent")?;
-        plan.files.push(copy_of(exe, usr.join("bin/acari"))?);
+        plan.files.extend(packaged_binaries(exe, &usr.join("bin"))?);
     }
     Ok(plan)
 }
@@ -224,6 +235,10 @@ fn macos_plan(roots: &Roots, launch: &Launch) -> Result<Plan> {
     let marker = marker(launch);
     let app = roots.data.join("Acari.app");
     let contents = app.join("Contents");
+    let (wrapper, target) = match launch {
+        Launch::Installed(exe) => ("acari-desktop", shell_quote(exe)),
+        Launch::Packaged(_) => ("launch-acari", "\"$(dirname \"$0\")/acari\"".to_string()),
+    };
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -232,7 +247,7 @@ fn macos_plan(roots: &Roots, launch: &Launch) -> Result<Plan> {
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>Acarí</string>
-  <key>CFBundleExecutable</key><string>acari-desktop</string>
+  <key>CFBundleExecutable</key><string>{wrapper}</string>
   <key>CFBundleIconFile</key><string>acari</string>
   <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -248,10 +263,6 @@ fn macos_plan(roots: &Roots, launch: &Launch) -> Result<Plan> {
 "#,
         version = env!("CARGO_PKG_VERSION"),
     );
-    let target = match launch {
-        Launch::Installed(exe) => shell_quote(exe),
-        Launch::Packaged(_) => "\"$(dirname \"$0\")/acari\"".to_string(),
-    };
     let script = format!(
         "#!/bin/sh\n# {marker}: opens the acari desktop app.\nexec {target} --desktop \"$@\"\n"
     );
@@ -264,7 +275,7 @@ fn macos_plan(roots: &Roots, launch: &Launch) -> Result<Plan> {
                 marked: true,
             },
             LauncherFile {
-                path: contents.join("MacOS/acari-desktop"),
+                path: contents.join("MacOS").join(wrapper),
                 contents: script.into_bytes(),
                 executable: true,
                 marked: true,
@@ -285,7 +296,8 @@ fn macos_plan(roots: &Roots, launch: &Launch) -> Result<Plan> {
         shortcut: None,
     };
     if let Launch::Packaged(exe) = launch {
-        plan.files.push(copy_of(exe, contents.join("MacOS/acari"))?);
+        plan.files
+            .extend(packaged_binaries(exe, &contents.join("MacOS"))?);
     }
     Ok(plan)
 }
@@ -308,7 +320,9 @@ fn windows_plan(roots: &Roots, exe: &Path) -> Plan {
             path: roots
                 .data
                 .join(r"Microsoft\Windows\Start Menu\Programs\Acarí.lnk"),
-            target: exe.to_path_buf(),
+            // The desktop app directly: it is a GUI executable, so the Start
+            // Menu entry opens no console window.
+            target: desktop_sibling(exe),
             icon,
         }),
     }
@@ -418,7 +432,7 @@ fn create_shortcut(shortcut: &Shortcut) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:ACARI_LNK); \
-                  $s.TargetPath = $env:ACARI_EXE; $s.Arguments = '--desktop'; \
+                  $s.TargetPath = $env:ACARI_EXE; \
                   $s.IconLocation = $env:ACARI_ICO; $s.Description = 'Acari disk analyzer'; $s.Save()";
     let status = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -560,7 +574,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn packages_carry_the_binary_and_launch_it_from_inside() {
+    fn packages_carry_both_binaries_and_launch_the_cli_from_inside() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("acari-built");
         std::fs::write(&exe, b"binary").unwrap();
@@ -570,9 +584,15 @@ mod tests {
             data: out.join("usr/share"),
             local: out.clone(),
         };
+        assert!(plan(Platform::Linux, &linux, &Launch::Packaged(exe.clone())).is_err());
+        std::fs::write(desktop_sibling(&exe), b"desktop binary").unwrap();
         let plan_linux = plan(Platform::Linux, &linux, &Launch::Packaged(exe.clone())).unwrap();
         install(&plan_linux).unwrap();
         assert_eq!(std::fs::read(out.join("usr/bin/acari")).unwrap(), b"binary");
+        assert_eq!(
+            std::fs::read(out.join("usr/bin/acari-desktop")).unwrap(),
+            b"desktop binary"
+        );
         let entry =
             std::fs::read_to_string(out.join("usr/share/applications/acari.desktop")).unwrap();
         assert!(entry.contains("Exec=acari --desktop\n"));
@@ -586,7 +606,13 @@ mod tests {
         install(&plan_mac).unwrap();
         let macos = out.join("Acari.app/Contents/MacOS");
         assert_eq!(std::fs::read(macos.join("acari")).unwrap(), b"binary");
-        let script = std::fs::read_to_string(macos.join("acari-desktop")).unwrap();
+        assert_eq!(
+            std::fs::read(macos.join("acari-desktop")).unwrap(),
+            b"desktop binary"
+        );
+        let plist = std::fs::read_to_string(macos.join("../Info.plist")).unwrap();
+        assert!(plist.contains("<key>CFBundleExecutable</key><string>launch-acari</string>"));
+        let script = std::fs::read_to_string(macos.join("launch-acari")).unwrap();
         assert!(script.contains(r#"exec "$(dirname "$0")/acari" --desktop"#));
         assert!(plan(Platform::Windows, &mac, &Launch::Packaged("x".into())).is_err());
     }
@@ -621,6 +647,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("acari-built");
         std::fs::write(&exe, b"binary").unwrap();
+        std::fs::write(desktop_sibling(&exe), b"desktop binary").unwrap();
         let mac = Roots {
             home: dir.path().into(),
             data: dir.path().into(),
@@ -636,7 +663,10 @@ mod tests {
         assert!(install(&installed).is_err());
         assert!(uninstall(&installed).is_err());
         assert!(dir.path().join("Acari.app/Contents/MacOS/acari").is_file());
-        assert!(dir.path().join("Acari.app/Contents/Info.plist").is_file());
+        assert_eq!(
+            carries_marker(&dir.path().join("Acari.app/Contents/Info.plist")),
+            Some(false)
+        );
     }
 
     #[test]

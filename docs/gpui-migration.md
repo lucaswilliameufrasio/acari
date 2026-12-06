@@ -1,40 +1,28 @@
-# Desktop GPUI migration: behavior to preserve
+# Desktop GPUI migration: behavior and coverage
 
-The existing implementation in `src/ui/desktop/` remains the active desktop
-interface until its replacement has been verified. A successful GPUI build or
-component render alone does not establish parity. An opt-in read-only slice is
-available via `cargo run --features gpui-kit --example acari-gpui-preview -- <path>`.
-It displays progress, cancellation, errors and paginated children, with read-only
-navigation and apparent/allocated sizes;
-it does not offer cleanup, chart navigation or configuration. The path defaults
-to the user's home directory, but no scan starts until the button is pressed.
+The desktop entry points `acari --desktop` and `acari desktop` launch the
+adjacent `acari-desktop` (`acari-desktop.exe` on Windows), which uses GPUI Kit
+0.12.0. The CLI, TUI and MCP server run without graphical libraries. On Linux,
+`acari-desktop` requires `libxcb1`, `libxkbcommon0` and `libxkbcommon-x11-0`
+(Debian/Ubuntu package names). The egui app and the GPUI and Rune prototypes
+were retired as described in [ADR 004](adr/004-gpui-for-the-desktop-app.md). Toolkit-independent
+tests live in `src/ui/desktop_core/tests.rs`; GPUI interaction and offscreen
+snapshot tests live in `src/ui/gpui/tests.rs`.
 
-| Journey | Existing contract | Replacement status |
+| Journey | Behavior in GPUI | Coverage |
 | --- | --- | --- |
-| Disk analysis | User selects a path or mounted volume; scanning is read-only, reports progress and errors, and can be cancelled. | Partial: path is supplied at launch; native rendering and interaction not yet verified |
-| Explore results | Navigate breadcrumbs and chart views, select an item, inspect apparent or allocated sizes, filter and sort. | Partial: tree navigation and pagination implemented; charts, filtering, sorting and visual validation remain pending |
-| Project roots | Roots are opt-in, validated and deduplicated; removing one edits configuration only. Inspecting a root starts read-only analysis. | Not implemented |
-| Cleanup preview | Scan targets with progress and cancellation; incomplete, expired or unsupported targets cannot be selected for cleanup. | Not implemented |
-| Cleanup confirmation | Snapshot target identity and dry-run mode; revalidate before execution, reject overlapping paths and require individual confirmation for special targets. | Not implemented |
-| Cleanup execution | Preserve dry-run semantics, system authorization for supported privileged actions, cancellation, detailed errors, and accurate unmeasured/partial results. Invalidate previews after real cleanup or worker disconnection. | Not implemented |
+| Disk analysis | Enter a path, choose a mounted volume or open the native folder picker. The background scan is read-only and supports progress, cancellation and errors. | `desktop_visual_disk_analysis_navigation_and_input`, `disk_worker_reads_fixture_reports_progress_and_supports_navigation`, `failed_disconnected_and_cancelled_scans_do_not_show_success` |
+| Explore results | Navigate with breadcrumbs, go up with Esc, inspect items using treemap, bars, sunburst or a paginated list, and switch size metric, filter and order. | `desktop_style_and_all_charts_render_at_small_and_large_sizes`, `desktop_visual_disk_analysis_navigation_and_input`, `disk_chart_order_toggle_switches_between_size_and_name`, `squarified_layout_preserves_area_proportions_and_skips_zeroes` |
+| Project roots | Adding a root is opt-in, validates paths and deduplicates. Removing a root edits config only; inspecting a root starts read-only analysis. | `project_roots_page_validates_deduplicates_inspects_and_only_removes_configuration`, plus existing config tests |
+| Cleanup preview | Target scans report progress and cancellation. Incomplete, expired and unsupported targets cannot be selected. Filtering, sorting and bulk selection remain available. | `desktop_visual_cleanup_preview_confirmation_and_partial_result`, `target_scan_progress_updates_only_matching_target_identity`, `expired_or_incomplete_previews_cannot_be_selected`, `cancelled_target_scan_does_not_mark_partial_preview_complete` |
+| Cleanup confirmation | Snapshot selected targets and mode, revalidate the preview before running, reject overlapping paths and require individual confirmation for special targets. Privileged targets remain report-only in the desktop. | `desktop_visual_cleanup_preview_confirmation_and_partial_result`, `changing_selection_or_dry_run_invalidates_confirmation`, `overlapping_file_targets_are_rejected_before_cleanup_worker_starts`, `special_target_cannot_start_as_part_of_batch_cleanup`, `modified_privileged_target_is_disabled_and_rejected_before_worker_start` |
+| Cleanup execution | Dry run retains the preview. Real cleanup and worker disconnection expire it. Report cancellation, unmeasured results, partial errors and volume changes. | `desktop_cleanup_dry_run_completes_through_worker_watch`, `cleanup_worker_dry_run_then_real_cleanup_only_touches_the_fixture`, `cleanup_completion_keeps_error_detail_and_partial_cancel_state`, `disconnected_cleanup_worker_releases_ui_and_reports_incomplete_result`, `desktop_visual_cleanup_preview_confirmation_and_partial_result` |
+| Accessibility | Analysis and cleanup buttons and target checkboxes expose accessible labels and roles and fit within a 1120 × 760 window. | `desktop_visual_disk_analysis_accessibility`, `desktop_visual_cleanup_accessibility` (GPUI Kit frame queries) |
 
-Before switching the active desktop entry point, exercise these journeys with
-synthetic fixtures, including failures and cancellation. Test native dialogs,
-keyboard interaction and actual window rendering separately from component
-tests, and check supported OS builds. Do not start real cleanup or use user data
-as a visual test fixture. The user reported a bug but has not yet supplied its
-reproduction steps; it cannot be treated as fixed by this migration.
-
-## Rune comparison
-
-`cargo run --manifest-path examples/rune-preview/Cargo.toml` launches a
-read-only comparison using the same cancellable disk scanner. Select a folder,
-scan, navigate a directory, return to its parent, then start and cancel another
-scan. Tab/Return operate the focusable actions. The prototype limits the list
-to the first 50 children. Its separate manifest confines Rune's required GPU,
-text and windowing dependency patches to this example.
-
-The Linux and arm64 macOS headless renderers each produced a 1440×1040
-initial frame. The runtime scan, navigation and cancellation test passed on
-both platforms. Native macOS folder selection and keyboard interaction remain
-unverified: the SSH session could not send Apple Events to System Events.
+The six [snapshot cases](../tests/snapshots/README.md) passed offscreen on
+Linux/Vulkan. Both desktop entry points also opened in a private X11 session,
+where the GTK file picker selected a temporary folder and the app reported its
+22-byte synthetic file without modifying it. X11 reported the configured title,
+minimum size, app ID and bundled icon. Native Wayland, macOS and Windows still
+require platform verification; GPUI Kit exposes the per-window icon option for
+X11 only.

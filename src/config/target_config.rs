@@ -372,7 +372,7 @@ pub fn load_config() -> TargetConfig {
     load_config_at(&path)
 }
 
-fn load_config_at(path: &std::path::Path) -> TargetConfig {
+pub(crate) fn load_config_at(path: &std::path::Path) -> TargetConfig {
     if !path.exists() {
         return TargetConfig::default();
     }

@@ -13,7 +13,7 @@ mod worktrees;
 
 pub(super) async fn dispatch(cli: &Cli, lang: Language) -> Result<()> {
     if cli.desktop {
-        return acari::ui::desktop::run_desktop();
+        return desktop::launch_desktop();
     }
 
     match &cli.command {

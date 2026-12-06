@@ -4,6 +4,18 @@ pub enum Language {
     English,
 }
 
+/// Select the locale before formatting, retaining compile-time format checks.
+macro_rules! localized_format {
+    ($language:expr, $pt:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        match $language {
+            $crate::i18n::Language::Portuguese => format!($pt $(, $arg)*),
+            $crate::i18n::Language::English => format!($en $(, $arg)*),
+        }
+    };
+}
+
+pub(crate) use localized_format;
+
 pub fn detect_language() -> Language {
     for var in &["LANG", "LC_ALL", "LC_MESSAGES"] {
         if let Ok(val) = std::env::var(var) {
@@ -75,7 +87,7 @@ pub mod msg {
         )
     }
 
-    fn s(pt: &'static str, en: &'static str, lang: Language) -> &'static str {
+    pub(crate) fn s(pt: &'static str, en: &'static str, lang: Language) -> &'static str {
         match lang {
             Language::Portuguese => pt,
             Language::English => en,

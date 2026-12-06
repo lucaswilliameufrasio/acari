@@ -1,35 +1,26 @@
 # Desktop visual tests
 
-The `egui_kittest` harness uses the desktop's real styling, UI, and event
-handlers at 1120 × 760 points (1 px/point, dark theme). Its synthetic targets
-and disk tree are injected in memory; it does not start scan or cleanup
-workers. `/acari-visual-fixture` represents a nonexistent location; do not
-create it. The desktop checks path metadata when showing target scopes.
-
-Run the AccessKit assertions without a GPU, display server, or screenshot
-files:
+The GPUI Kit test windows run the production view and send real GPUI pointer
+and keyboard events. They cover input, chart navigation, project roots,
+cleanup preview, confirmation, dry-run worker completion, partial results and
+accessible controls. The fixtures live in temporary directories.
 
 ```sh
-cargo test --locked --lib desktop_visual
+CARGO_TARGET_DIR=$PWD/target cargo test --locked --lib ui::desktop::tests
 ```
 
-The pixel test is `#[ignore]` by default because the runner needs a compatible
-wgpu adapter and pixel output can vary by driver. The Linux reference PNGs
-were generated offscreen with Vulkan. On GPU-less Linux, Mesa lavapipe
-(`mesa-vulkan-drivers` on Ubuntu) is a Vulkan software adapter. When available,
-set `VK_DRIVER_FILES` to its installed ICD JSON to select it explicitly (run
-`vulkaninfo --summary` to verify the adapter). Lavapipe and the hosted Ubuntu
-runner were not validated for these baselines.
-
-Run the ignored test locally, or update missing/mismatched baselines after an
-intentional UI change:
+The six PNGs in `desktop/` capture the production view offscreen at 1120 × 760
+in dark mode with reduced motion. The pixel test only runs on Linux because
+the references use Linux system fonts, and it is ignored by default because it
+needs an offscreen Vulkan adapter. It uses synthetic worker events.
+Fewer than 4,000 pixels may differ by
+more than 40 in a channel, to allow temporary-path glyphs and rasterization
+differences.
 
 ```sh
-WGPU_BACKEND=vulkan cargo test --locked --lib desktop_visual_snapshots -- --ignored
-UPDATE_SNAPSHOTS=1 WGPU_BACKEND=vulkan cargo test --locked --lib desktop_visual_snapshots -- --ignored
+CARGO_TARGET_DIR=$PWD/target cargo test --locked --lib desktop_visual_snapshots -- --ignored
+UPDATE_SNAPSHOTS=1 CARGO_TARGET_DIR=$PWD/target cargo test --locked --lib desktop_visual_snapshots -- --ignored
 ```
 
-The comparison uses a per-pixel YIQ threshold of `0.6`, with up to 10 pixels
-allowed above it. Inspect changed PNGs and any `.diff.png` files before
-accepting new baselines. To export the actual frames for review in either mode,
-set `ACARI_SCREENSHOT_DIR` to an absolute directory outside the checkout.
+Inspect the PNGs before accepting changes. Offscreen tests do not exercise
+the native folder dialog, compositor decorations or installed icon.

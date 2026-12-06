@@ -135,6 +135,14 @@
                                 Source='$(var.CargoTargetBinDir)\headless_cleaner.exe'
                                 KeyPath='yes'/>
                         </Component>
+                        <Component Id='binary2' Guid='*'>
+                            <File
+                                Id='exe2'
+                                Name='acari-desktop.exe'
+                                DiskId='1'
+                                Source='$(var.CargoTargetBinDir)\acari-desktop.exe'
+                                KeyPath='yes'/>
+                        </Component>
                     </Directory>
                 </Directory>
             </Directory>
@@ -148,8 +156,7 @@
                     Id='AcariDesktopShortcut'
                     Name='Acarí'
                     Description='See what fills your disk and clean it safely'
-                    Target='[Bin]acari.exe'
-                    Arguments='--desktop'
+                    Target='[Bin]acari-desktop.exe'
                     WorkingDirectory='Bin'
                     Icon='acari.ico'/>
                 <RegistryValue
@@ -180,6 +187,7 @@
 
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='binary1'/>
+            <ComponentRef Id='binary2'/>
 
             <Feature
                 Id='Environment'
