@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-07
+
+### Bug Fixes
+
+- Correct stale docs, platform claims and project scan lock handling
+
+### CI / Build
+
+- Keep validated dependencies when preparing a release
+
+### Features
+
+- Declare MCP output schemas, support MCP 2025-11-25 and ship Intel macOS builds
+- Add the Acarí logo, desktop launchers and packages, readable cleanup output and MCP resources
+- Migrate the desktop app to GPUI
+
 ## [1.1.0] - 2026-12-05
 
 ### Bug Fixes
@@ -18,6 +34,8 @@ All notable changes to this project will be documented in this file.
 ### Chores
 
 - Upgrade toolchain, dependencies and CI pins
+- Prepare for v1.1.0
+- Preserve validated dependencies and license inventory
 
 ### Features
 
