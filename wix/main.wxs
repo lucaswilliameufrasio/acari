@@ -159,8 +159,12 @@
                     Target='[Bin]acari-desktop.exe'
                     WorkingDirectory='Bin'
                     Icon='acari.ico'/>
+                <!-- ICE38/ICE43: a component in the Start Menu with a non-advertised
+                     shortcut must use an HKCU registry value as its KeyPath (HKMU fails
+                     validation). Known limit: if another user uninstalls, this marker
+                     stays in the installing user's HKCU; the shortcut itself is removed. -->
                 <RegistryValue
-                    Root='HKMU'
+                    Root='HKCU'
                     Key='Software\acari'
                     Name='StartMenuShortcut'
                     Type='integer'
