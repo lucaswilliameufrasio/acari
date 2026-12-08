@@ -144,9 +144,14 @@ pub fn evaluate(
 /// Small clock inversions are tolerated; a sample further in the future than
 /// this is dropped so a corrected clock can start recording again.
 const MAX_CLOCK_SKEW: u64 = 5 * 60;
+/// One sample per minute per volume keeps frequent `check` calls from growing
+/// the file without bound while retaining two days of history.
+const SAMPLE_INTERVAL: u64 = 60;
+const MAX_SAMPLES: usize = 2 * 24 * 60 + 16;
 
-/// Keep the sample list bounded: drop anything older than two days, and any
-/// sample left in the future by a clock correction.
+/// Keep the sample list bounded: drop anything older than two days, any
+/// sample left in the future by a clock correction, and extra readings that
+/// fall in the same minute.
 pub fn push_sample(history: &mut Vec<Sample>, sample: Sample, now: u64) {
     history.push(sample);
     let horizon = now.saturating_add(MAX_CLOCK_SKEW);
@@ -157,6 +162,23 @@ pub fn push_sample(history: &mut Vec<Sample>, sample: Sample, now: u64) {
         .max()
         .unwrap_or(sample.at.min(horizon));
     history.retain(|s| s.at <= horizon && newest.saturating_sub(s.at) <= 2 * DAY_SECS);
+
+    history.sort_by_key(|s| s.at);
+    let mut coalesced: Vec<Sample> = Vec::with_capacity(history.len());
+    for sample in history.drain(..) {
+        if let Some(last) = coalesced.last_mut()
+            && last.at / SAMPLE_INTERVAL == sample.at / SAMPLE_INTERVAL
+        {
+            // Keep the most recent reading for the minute.
+            *last = sample;
+        } else {
+            coalesced.push(sample);
+        }
+    }
+    if coalesced.len() > MAX_SAMPLES {
+        coalesced.drain(..coalesced.len() - MAX_SAMPLES);
+    }
+    *history = coalesced;
 }
 
 #[cfg(test)]
@@ -274,6 +296,26 @@ mod tests {
             vec![Sample { at: now, free: 2 }],
             "the sample from the wrong clock must be dropped"
         );
+    }
+
+    #[test]
+    fn many_checks_in_one_minute_keep_a_single_sample() {
+        let start = 10 * DAY_SECS;
+        let mut h = Vec::new();
+        for second in 0..120 {
+            let now = start + second;
+            push_sample(
+                &mut h,
+                Sample {
+                    at: now,
+                    free: 1_000 - u64::from(second),
+                },
+                now,
+            );
+        }
+        assert_eq!(h.len(), 2, "one sample per minute across two minutes");
+        assert_eq!(h[0].free, 1_000 - 59);
+        assert_eq!(h[1].free, 1_000 - 119);
     }
 
     #[test]
