@@ -145,13 +145,17 @@ pub fn evaluate(
 /// this is dropped so a corrected clock can start recording again.
 const MAX_CLOCK_SKEW: u64 = 5 * 60;
 /// One sample per minute per volume keeps frequent `check` calls from growing
-/// the file without bound while retaining two days of history.
+/// the file without bound while retaining two days of history. Each minute
+/// keeps its latest reading and its free-space peak: fast-fill compares the
+/// current free space with the highest value seen, so dropping the peak would
+/// hide a drop that happened inside a single minute.
 const SAMPLE_INTERVAL: u64 = 60;
-const MAX_SAMPLES: usize = 2 * 24 * 60 + 16;
+const SAMPLES_PER_MINUTE: usize = 2;
+const MAX_SAMPLES: usize = 2 * 24 * 60 * SAMPLES_PER_MINUTE + 16;
 
 /// Keep the sample list bounded: drop anything older than two days, any
 /// sample left in the future by a clock correction, and extra readings that
-/// fall in the same minute.
+/// fall in the same minute (keeping that minute's peak and latest reading).
 pub fn push_sample(history: &mut Vec<Sample>, sample: Sample, now: u64) {
     history.push(sample);
     let horizon = now.saturating_add(MAX_CLOCK_SKEW);
@@ -165,14 +169,26 @@ pub fn push_sample(history: &mut Vec<Sample>, sample: Sample, now: u64) {
 
     history.sort_by_key(|s| s.at);
     let mut coalesced: Vec<Sample> = Vec::with_capacity(history.len());
-    for sample in history.drain(..) {
-        if let Some(last) = coalesced.last_mut()
-            && last.at / SAMPLE_INTERVAL == sample.at / SAMPLE_INTERVAL
-        {
-            // Keep the most recent reading for the minute.
-            *last = sample;
-        } else {
-            coalesced.push(sample);
+    {
+        let mut samples = history.drain(..).peekable();
+        while let Some(first) = samples.next() {
+            let minute = first.at / SAMPLE_INTERVAL;
+            let mut latest = first;
+            let mut peak = first;
+            while let Some(next) = samples.peek() {
+                if next.at / SAMPLE_INTERVAL != minute {
+                    break;
+                }
+                let next = samples.next().expect("just peeked");
+                latest = next;
+                if next.free > peak.free {
+                    peak = next;
+                }
+            }
+            if peak.at != latest.at {
+                coalesced.push(peak);
+            }
+            coalesced.push(latest);
         }
     }
     if coalesced.len() > MAX_SAMPLES {
@@ -299,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn many_checks_in_one_minute_keep_a_single_sample() {
+    fn many_checks_in_one_minute_keep_the_peak_and_the_latest() {
         let start = 10 * DAY_SECS;
         let mut h = Vec::new();
         for second in 0..120 {
@@ -313,9 +329,52 @@ mod tests {
                 now,
             );
         }
-        assert_eq!(h.len(), 2, "one sample per minute across two minutes");
-        assert_eq!(h[0].free, 1_000 - 59);
-        assert_eq!(h[1].free, 1_000 - 119);
+        assert_eq!(h.len(), 4, "peak and latest per minute across two minutes");
+        assert_eq!(h[0].free, 1_000, "peak of the first minute");
+        assert_eq!(h[1].free, 1_000 - 59, "latest of the first minute");
+        assert_eq!(h[2].free, 1_000 - 60, "peak of the second minute");
+        assert_eq!(h[3].free, 1_000 - 119, "latest of the second minute");
+    }
+
+    #[test]
+    fn a_drop_inside_a_minute_still_counts_as_a_fast_fill() {
+        let t = AlertThresholds::default();
+        let start = 10 * DAY_SECS;
+        let mut h = Vec::new();
+        push_sample(
+            &mut h,
+            Sample {
+                at: start,
+                free: 300 * GB,
+            },
+            start,
+        );
+        push_sample(
+            &mut h,
+            Sample {
+                at: start + 30,
+                free: 250 * GB,
+            },
+            start + 30,
+        );
+        push_sample(
+            &mut h,
+            Sample {
+                at: start + 120,
+                free: 220 * GB,
+            },
+            start + 120,
+        );
+        let now = start + 120;
+        let s = evaluate(TB, 780 * GB, 220 * GB, &h, now, &t);
+        assert_eq!(
+            s.reasons,
+            vec![AlertReason::FastFill {
+                lost: 80 * GB,
+                hours: 1
+            }],
+            "the 300 GB peak from the earlier minute must survive: {h:?}"
+        );
     }
 
     #[test]
