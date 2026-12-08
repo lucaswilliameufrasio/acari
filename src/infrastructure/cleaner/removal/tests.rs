@@ -137,6 +137,79 @@ fn mount_point_below_a_preserved_root_marks_cleanup_incomplete() {
 
 #[cfg(unix)]
 #[test]
+fn clearing_flags_leaves_a_skipped_mount_point_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    let mount = target.join("mnt");
+    fs::create_dir_all(mount.join("nested")).unwrap();
+    fs::create_dir_all(target.join("sub/deep")).unwrap();
+    fs::write(target.join("sub/deep/file"), b"clearable").unwrap();
+    fs::write(mount.join("nested/keep.txt"), b"preserved").unwrap();
+
+    let mut cleared = Vec::new();
+    super::clear_flags_within(
+        &target,
+        |path, _| Some(u64::from(path.starts_with(&mount))),
+        &mut |path| cleared.push(path.to_path_buf()),
+    );
+
+    assert!(
+        !cleared.iter().any(|path| path.starts_with(&mount)),
+        "the mount point and its content must keep their flags: {cleared:?}"
+    );
+    for expected in [
+        target.clone(),
+        target.join("sub"),
+        target.join("sub/deep"),
+        target.join("sub/deep").join("file"),
+    ] {
+        assert!(
+            cleared.contains(&expected),
+            "{expected:?} is on the target filesystem and should have its flags cleared"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clearing_flags_never_follows_a_symlink_out_of_the_target() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"outside").unwrap();
+    symlink(&outside, target.join("link")).unwrap();
+
+    let mut cleared = Vec::new();
+    super::clear_flags_within(&target, |_, _| Some(0), &mut |path| {
+        cleared.push(path.to_path_buf())
+    });
+
+    assert_eq!(cleared, vec![target.clone()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn clearing_flags_without_a_known_device_visits_every_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    fs::create_dir_all(target.join("sub")).unwrap();
+    fs::write(target.join("sub/file"), b"x").unwrap();
+
+    let mut cleared = Vec::new();
+    super::clear_flags_within(&target, |_, _| None, &mut |path| {
+        cleared.push(path.to_path_buf());
+    });
+
+    assert_eq!(cleared.len(), 3, "{cleared:?}");
+    assert!(cleared.contains(&target.join("sub/file")));
+}
+
+#[cfg(unix)]
+#[test]
 fn hard_links_inside_a_target_count_their_length_once() {
     use std::sync::{Arc, atomic::AtomicBool};
     let temp = tempfile::tempdir().unwrap();

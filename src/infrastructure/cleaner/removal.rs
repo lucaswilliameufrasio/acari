@@ -157,6 +157,44 @@ fn device_of(metadata: &fs::Metadata) -> Option<u64> {
     }
 }
 
+/// Clear immutable flags below `path` without leaving the target's filesystem.
+///
+/// `chflags -R` would follow removal into a mount point that cleanup
+/// deliberately skipped, so flags are cleared entry by entry instead and a
+/// mount point below the target is left untouched, content included.
+#[cfg(any(target_os = "macos", test))]
+fn clear_flags_within(
+    path: &Path,
+    device: impl Fn(&Path, &fs::Metadata) -> Option<u64>,
+    clear: &mut dyn FnMut(&Path),
+) {
+    let root_device = fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| device(path, &m));
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        // A symlink is removed as a link; following it here would clear flags
+        // on a file outside the target.
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let is_directory = metadata.is_dir();
+        if !is_directory && !metadata.is_file() {
+            continue;
+        }
+        if current != path && root_device.is_some() && device(&current, &metadata) != root_device {
+            continue;
+        }
+        clear(&current);
+        if is_directory && let Ok(entries) = fs::read_dir(&current) {
+            stack.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+}
+
 fn remove_directory_contents(
     path: &Path,
     remove_root: bool,
@@ -287,11 +325,16 @@ fn force_remove_contents_with_progress(
         return first;
     }
     {
-        let _ = std::process::Command::new("chflags")
-            .arg("-R")
-            .arg("nouchg")
-            .arg(path)
-            .output();
+        clear_flags_within(
+            path,
+            |_: &Path, metadata: &fs::Metadata| device_of(metadata),
+            &mut |entry| {
+                let _ = std::process::Command::new("chflags")
+                    .arg("nouchg")
+                    .arg(entry)
+                    .output();
+            },
+        );
         let mut retry = remove_entry_contents_with_progress(path, progress, cancel);
         retry.reclaimed_bytes = retry.reclaimed_bytes.saturating_add(first.reclaimed_bytes);
         retry.removed_entries = retry.removed_entries.saturating_add(first.removed_entries);
