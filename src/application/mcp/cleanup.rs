@@ -42,6 +42,15 @@ impl Server {
     fn scan(&self, targets: Vec<CleanTarget>, cfg: &TargetConfig) -> Result<Vec<Scanned>, String> {
         let excludes = cfg.scan.exclude_patterns.clone();
         let priority = cfg.scan.io_priority;
+        let mut seen = std::collections::HashSet::new();
+        for target in &targets {
+            if !seen.insert(target.name.to_string()) {
+                return Err(format!(
+                    "duplicate target name {:?}: rename one of them before scanning",
+                    target.name
+                ));
+            }
+        }
         let lookup: HashMap<String, CleanTarget> = targets
             .iter()
             .map(|t| (t.name.to_string(), t.clone()))
