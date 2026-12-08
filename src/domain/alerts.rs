@@ -117,16 +117,16 @@ pub fn evaluate(
     }
     let fast = t.fast_fill_gb.saturating_mul(GB);
     if fast > 0
-        && let Some(oldest) = history
+        && let Some(peak) = history
             .iter()
             .filter(|s| s.at <= now && now - s.at <= DAY_SECS)
-            .min_by_key(|s| s.at)
-        && oldest.free > free
-        && oldest.free - free >= fast
+            .max_by_key(|s| s.free)
+        && peak.free > free
+        && peak.free - free >= fast
     {
         reasons.push(AlertReason::FastFill {
-            lost: oldest.free - free,
-            hours: ((now - oldest.at) / 3600).max(1),
+            lost: peak.free - free,
+            hours: ((now - peak.at) / 3600).max(1),
         });
         raise(AlertLevel::Warning);
     }
@@ -216,6 +216,30 @@ mod tests {
             vec![AlertReason::FastFill {
                 lost: 60 * GB,
                 hours: 20
+            }]
+        );
+    }
+
+    #[test]
+    fn fast_fill_compares_with_the_peak_inside_the_window() {
+        let t = AlertThresholds::default();
+        let now = 10 * DAY_SECS;
+        let history = [
+            Sample {
+                at: now - 23 * 3600,
+                free: 100 * GB,
+            },
+            Sample {
+                at: now - 2 * 3600,
+                free: 300 * GB,
+            },
+        ];
+        let s = evaluate(TB, 780 * GB, 220 * GB, &history, now, &t);
+        assert_eq!(
+            s.reasons,
+            vec![AlertReason::FastFill {
+                lost: 80 * GB,
+                hours: 2
             }]
         );
     }
