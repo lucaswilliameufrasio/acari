@@ -762,6 +762,29 @@ fn history_shows_entries_and_clear_removes() {
 }
 
 #[test]
+fn history_json_clear_keeps_stdout_a_single_json_document() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let log = temp.path().join("history.log");
+    fs::write(
+        &log,
+        "2026-01-01 00:00:00 | Clean completed | targets=1 reclaimed=100 errors=0\n",
+    )
+    .expect("write history");
+
+    let output = cmd()
+        .env("ACARI_DATA_HOME", temp.path())
+        .args(["history", "--json", "--clear"])
+        .output()
+        .expect("history --json --clear");
+    assert!(output.status.success());
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must remain one JSON document");
+    assert_eq!(json["events"][0]["kind"], "clean_completed");
+    assert!(!output.stderr.is_empty(), "confirmation goes to stderr");
+    assert!(!log.exists(), "history log should be removed after --clear");
+}
+
+#[test]
 fn df_prints_overview() {
     cmd()
         .arg("df")
