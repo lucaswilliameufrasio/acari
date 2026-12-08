@@ -98,6 +98,23 @@ pub fn record_path_cleanup(
     }
 }
 
+/// Volume paths are written inside a comma-separated list, so commas (and the
+/// `]` that closes it) are percent-encoded. Old lines without escaping still
+/// parse; only a path containing a comma was ambiguous there.
+fn escape_volume(raw: &str) -> String {
+    raw.replace('%', "%25")
+        .replace(',', "%2C")
+        .replace(']', "%5D")
+        .replace(':', "%3A")
+}
+
+fn unescape_volume(raw: &str) -> String {
+    raw.replace("%3A", ":")
+        .replace("%5D", "]")
+        .replace("%2C", ",")
+        .replace("%25", "%")
+}
+
 /// `Clean completed` line. Sizes are logical sizes of removed files; each
 /// volume's measured free-space change is listed separately.
 pub fn clean_completed_line(
@@ -113,7 +130,10 @@ pub fn clean_completed_line(
             let change = v
                 .change_bytes
                 .map_or_else(|| "unmeasured".to_owned(), |c| c.to_string());
-            format!("{}:{change}", v.volume.display())
+            format!(
+                "{}:{change}",
+                escape_volume(&v.volume.display().to_string())
+            )
         })
         .collect();
     let source = if source.is_empty() {
@@ -225,7 +245,7 @@ pub fn parse_entry(line: &str) -> HistoryEvent {
                 .filter_map(|item| {
                     let (volume, change) = item.rsplit_once(':')?;
                     Some(VolumeChangeEntry {
-                        volume: PathBuf::from(volume),
+                        volume: PathBuf::from(unescape_volume(volume)),
                         change_bytes: change.parse().ok(),
                     })
                 })
@@ -415,6 +435,32 @@ mod tests {
         assert_eq!(source.as_deref(), Some("mcp"));
         assert_eq!(removed_logical_bytes, Some(42));
         assert_eq!(volume_free_changes[0].change_bytes, Some(10));
+    }
+
+    #[test]
+    fn a_volume_path_with_a_comma_round_trips() {
+        let volume = std::path::PathBuf::from("/mnt/data,backup");
+        let line = clean_completed_line(
+            "",
+            1,
+            10,
+            &[crate::domain::VolumeFreeChange {
+                volume: volume.clone(),
+                change_bytes: Some(-5),
+                settled: None,
+            }],
+            0,
+        );
+        let HistoryEvent::CleanCompleted {
+            volume_free_changes,
+            ..
+        } = parse_entry(&line)
+        else {
+            panic!("{line}");
+        };
+        assert_eq!(volume_free_changes.len(), 1, "{line}");
+        assert_eq!(volume_free_changes[0].volume, volume);
+        assert_eq!(volume_free_changes[0].change_bytes, Some(-5));
     }
 
     #[test]
