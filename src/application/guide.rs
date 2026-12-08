@@ -322,6 +322,54 @@ mod tests {
         assert!(!hint.contains("regained 0 B"), "{hint}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_totals_from_another_volume_do_not_claim_compression() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let report = GuideReport {
+            requires_admin: Vec::new(),
+            schema_version: 1,
+            min_bytes: Some(1),
+            generated_at: 0,
+            volume: Some(Volume {
+                path: root.clone(),
+                total: 100,
+                used: 10,
+                free: 90,
+            }),
+            roots: vec![
+                RootUsage {
+                    path: root,
+                    bytes: 5,
+                },
+                RootUsage {
+                    path: PathBuf::from("/proc"),
+                    bytes: 1_000,
+                },
+            ],
+            outside_roots: None,
+            categories: Vec::new(),
+            findings: Vec::new(),
+            totals: Totals {
+                explained: 0,
+                safe: 0,
+                app: 0,
+                review: 0,
+            },
+            next_steps: Vec::new(),
+            scan_errors: 0,
+            unmeasured_paths: Default::default(),
+            denied_paths: Default::default(),
+            elapsed_secs: 0.0,
+        };
+        let text = render_text(&report, &GuideOptions::default(), Language::English);
+        assert!(
+            !text.contains("Root totals"),
+            "another volume's roots must not be summed in: {text}"
+        );
+    }
+
     #[test]
     fn category_slugs_round_trip() {
         for slug in category_slugs() {
