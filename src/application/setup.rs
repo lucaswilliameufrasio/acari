@@ -382,25 +382,39 @@ fn step_reminders(ctx: &mut SetupContext<'_>) {
     let home = ctx.home.clone();
     for job in [Job::Check, Job::Report] {
         let installed = schedule::is_installed(&home, job);
-        let question = match (job, installed, lang) {
-            (Job::Check, false, Language::Portuguese) => {
+        // Files on disk do not prove the timer runs: ask the service manager.
+        let active = schedule::is_active(job).unwrap_or(installed);
+        let question = match (job, installed, active, lang) {
+            (Job::Check, false, _, Language::Portuguese) => {
                 "  Avisar com notificação quando o disco passar do limite (checa de hora em hora, sem varrer)?"
             }
-            (Job::Check, false, Language::English) => {
+            (Job::Check, false, _, Language::English) => {
                 "  Notify me when the disk crosses the threshold (hourly check, no scan)?"
             }
-            (Job::Check, true, Language::Portuguese) => {
+            (Job::Check, true, true, Language::Portuguese) => {
                 "  Notificação de disco cheio ativa. Manter?"
             }
-            (Job::Check, true, Language::English) => "  Low-disk notification active. Keep?",
-            (Job::Report, false, Language::Portuguese) => {
+            (Job::Check, true, true, Language::English) => "  Low-disk notification active. Keep?",
+            (Job::Check, true, false, Language::Portuguese) => {
+                "  Notificação de disco cheio instalada, mas inativa. Reativar?"
+            }
+            (Job::Check, true, false, Language::English) => {
+                "  Low-disk notification is installed but inactive. Activate it?"
+            }
+            (Job::Report, false, _, Language::Portuguese) => {
                 "  Atualizar o relatório toda semana em segundo plano (prioridade baixa)? Deixa `acari check`, hooks e MCP instantâneos."
             }
-            (Job::Report, false, Language::English) => {
+            (Job::Report, false, _, Language::English) => {
                 "  Refresh the report weekly in the background (low priority)? Keeps `acari check`, hooks and MCP instant."
             }
-            (Job::Report, true, Language::Portuguese) => "  Relatório semanal ativo. Manter?",
-            (Job::Report, true, Language::English) => "  Weekly report active. Keep?",
+            (Job::Report, true, true, Language::Portuguese) => "  Relatório semanal ativo. Manter?",
+            (Job::Report, true, true, Language::English) => "  Weekly report active. Keep?",
+            (Job::Report, true, false, Language::Portuguese) => {
+                "  Relatório semanal instalado, mas inativo. Reativar?"
+            }
+            (Job::Report, true, false, Language::English) => {
+                "  Weekly report is installed but inactive. Activate it?"
+            }
         };
         let want = confirm_external(ctx.prompter, question, lang);
         let changes = match (want, installed) {
