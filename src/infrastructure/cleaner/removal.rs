@@ -122,25 +122,32 @@ fn remove_entry_contents_with_progress(
 }
 
 /// True unless another hard link to the same file was already counted.
-fn first_link(metadata: &fs::Metadata, seen: &mut std::collections::HashSet<(u64, u64)>) -> bool {
+fn first_link(metadata: &fs::Metadata, seen: &std::collections::HashSet<(u64, u64)>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Removing a link lowers the count of the rest, so a file seen with
-        // several links stays remembered even when its last link shows one.
-        let key = (metadata.dev(), metadata.ino());
-        if seen.contains(&key) {
-            return false;
-        }
-        if metadata.nlink() > 1 {
-            seen.insert(key);
-        }
-        true
+        !seen.contains(&(metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
     {
         let _ = (metadata, seen);
         true
+    }
+}
+
+/// Remember a file with several links only after its removal succeeded: a
+/// link that could not be removed must let the next link count the size.
+fn remember_link(metadata: &fs::Metadata, seen: &mut std::collections::HashSet<(u64, u64)>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            seen.insert((metadata.dev(), metadata.ino()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, seen);
     }
 }
 
@@ -292,15 +299,18 @@ fn remove_directory_contents_with(
                 }
             };
             if child_metadata.file_type().is_symlink() || child_metadata.is_file() {
-                let size =
-                    if child_metadata.is_file() && first_link(&child_metadata, &mut linked_files) {
-                        child_metadata.len()
-                    } else {
-                        0
-                    };
+                let size = if child_metadata.is_file() && first_link(&child_metadata, &linked_files)
+                {
+                    child_metadata.len()
+                } else {
+                    0
+                };
                 if remove_with_retry(&child, path, |p| fs::remove_file(p)).is_err() {
                     outcome.record_failure(&child, size);
                     continue;
+                }
+                if child_metadata.is_file() {
+                    remember_link(&child_metadata, &mut linked_files);
                 }
                 outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(size);
                 outcome.removed_entries = outcome.removed_entries.saturating_add(1);

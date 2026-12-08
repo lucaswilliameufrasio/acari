@@ -51,6 +51,25 @@ fn failure_sample_includes_every_path_below_limit() {
 
 #[cfg(unix)]
 #[test]
+fn a_failed_link_removal_lets_the_next_link_count_the_size() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    fs::write(&a, b"12345").unwrap();
+    fs::hard_link(&a, &b).unwrap();
+    let meta = fs::symlink_metadata(&a).unwrap();
+    let mut seen = std::collections::HashSet::new();
+
+    assert!(super::first_link(&meta, &seen));
+    // The first removal failed, so nothing was remembered.
+    assert!(super::first_link(&meta, &seen));
+    super::remember_link(&meta, &mut seen);
+    assert!(!super::first_link(&meta, &seen));
+    assert_eq!(meta.len(), 5);
+}
+
+#[cfg(unix)]
+#[test]
 fn cleanup_refuses_target_replaced_after_resolution() {
     use std::os::unix::fs::symlink;
 
