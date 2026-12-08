@@ -161,17 +161,24 @@ pub(super) fn delete_build_dir_with(
         .ok_or("pass `path` (a project_builds finding from disk_guide) or `paths`")?;
     let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
     let prepared = prepare_build_dir(raw, dry_run, &cancel)?;
-    // validate_build_dir guarantees a parent; it stays on the same volume
-    // after the folder itself is gone.
-    let volume = prepared
+    // Measure the folder's own volume while it still exists; if it is a mount
+    // point its contents are removed but the mount point itself remains, so
+    // only a normal folder falls back to the parent (same volume).
+    let volume = prepared.path.clone();
+    let parent = prepared
         .path
         .parent()
         .ok_or("no parent directory")?
         .to_owned();
     let free_before = if dry_run { None } else { volume_free(&volume) };
     let (r, failures) = remove_build_dir(&prepared, dry_run);
-    let volume_settled = if dry_run { None } else { settle(&volume) };
-    let free_after = if dry_run { None } else { volume_free(&volume) };
+    let probe = if volume.exists() {
+        volume.as_path()
+    } else {
+        parent.as_path()
+    };
+    let volume_settled = if dry_run { None } else { settle(probe) };
+    let free_after = if dry_run { None } else { volume_free(probe) };
     let volume_free_change_bytes = free_before
         .zip(free_after)
         .map(|(before, after)| i128::from(after) - i128::from(before));
@@ -381,7 +388,7 @@ where
     }
     if !dry_run {
         for dir in &prepared {
-            volumes.track(dir.path.parent().unwrap_or(&dir.path));
+            volumes.track(&dir.path);
         }
     }
     let mut results = Vec::new();
