@@ -141,12 +141,22 @@ pub fn evaluate(
     }
 }
 
-/// Keep the sample list bounded: drop anything older than two days.
-pub fn push_sample(history: &mut Vec<Sample>, sample: Sample) {
+/// Small clock inversions are tolerated; a sample further in the future than
+/// this is dropped so a corrected clock can start recording again.
+const MAX_CLOCK_SKEW: u64 = 5 * 60;
+
+/// Keep the sample list bounded: drop anything older than two days, and any
+/// sample left in the future by a clock correction.
+pub fn push_sample(history: &mut Vec<Sample>, sample: Sample, now: u64) {
     history.push(sample);
-    // Relative to the newest sample, so an out-of-order one drops nothing.
-    let newest = history.iter().map(|s| s.at).max().unwrap_or(sample.at);
-    history.retain(|s| newest - s.at <= 2 * DAY_SECS);
+    let horizon = now.saturating_add(MAX_CLOCK_SKEW);
+    let newest = history
+        .iter()
+        .map(|s| s.at)
+        .filter(|at| *at <= horizon)
+        .max()
+        .unwrap_or(sample.at.min(horizon));
+    history.retain(|s| s.at <= horizon && newest.saturating_sub(s.at) <= 2 * DAY_SECS);
 }
 
 #[cfg(test)]
@@ -222,8 +232,24 @@ mod tests {
                 at: 10 * DAY_SECS - 60,
                 free: 2,
             },
+            10 * DAY_SECS,
         );
         assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn a_future_sample_does_not_block_recording_after_a_clock_fix() {
+        let now = 10 * DAY_SECS;
+        let mut h = vec![Sample {
+            at: now + 3 * DAY_SECS,
+            free: 1,
+        }];
+        push_sample(&mut h, Sample { at: now, free: 2 }, now);
+        assert_eq!(
+            h,
+            vec![Sample { at: now, free: 2 }],
+            "the sample from the wrong clock must be dropped"
+        );
     }
 
     #[test]
@@ -241,6 +267,7 @@ mod tests {
                 at: 3 * DAY_SECS,
                 free: 1,
             },
+            3 * DAY_SECS,
         );
         assert_eq!(h.len(), 2);
         assert_eq!(h[0].at, DAY_SECS);
