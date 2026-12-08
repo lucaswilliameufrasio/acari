@@ -339,9 +339,7 @@ fn carries_marker(path: &Path) -> Option<bool> {
 /// icon path must never be mistaken for acari's just because the launcher is
 /// installed.
 fn known_icon(bytes: &[u8]) -> bool {
-    [ICON_SVG, ICON_PNG_256, ICON_PNG_512, ICON_ICNS, ICON_ICO]
-        .iter()
-        .any(|icon| *icon == bytes)
+    [ICON_SVG, ICON_PNG_256, ICON_PNG_512, ICON_ICNS, ICON_ICO].contains(&bytes)
 }
 
 /// A file that exists and that acari cannot show it wrote. Marked files must

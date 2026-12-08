@@ -308,7 +308,7 @@ mod tests {
                 &mut h,
                 Sample {
                     at: now,
-                    free: 1_000 - u64::from(second),
+                    free: 1_000 - second,
                 },
                 now,
             );
