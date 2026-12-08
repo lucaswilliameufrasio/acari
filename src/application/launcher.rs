@@ -409,15 +409,25 @@ pub fn uninstall(plan: &Plan) -> Result<Vec<PathBuf>> {
     let shortcut_ours = shortcut_is_ours(plan);
     let mut removed = Vec::new();
     for file in &plan.files {
-        if std::fs::remove_file(&file.path).is_ok() {
-            removed.push(file.path.clone());
+        match std::fs::remove_file(&file.path) {
+            Ok(()) => removed.push(file.path.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not remove {}", file.path.display()));
+            }
         }
     }
     if let Some(shortcut) = &plan.shortcut
         && shortcut_ours
-        && std::fs::remove_file(&shortcut.path).is_ok()
     {
-        removed.push(shortcut.path.clone());
+        match std::fs::remove_file(&shortcut.path) {
+            Ok(()) => removed.push(shortcut.path.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("could not remove {}", shortcut.path.display()));
+            }
+        }
     }
     for dir in &plan.owned_dirs {
         // Only empty folders go: anything else in the bundle stays.
@@ -667,6 +677,31 @@ mod tests {
             carries_marker(&dir.path().join("Acari.app/Contents/Info.plist")),
             Some(false)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_reports_a_file_it_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let plan = plan(
+            Platform::Linux,
+            &roots,
+            &Launch::Installed("/usr/bin/acari".into()),
+        )
+        .unwrap();
+        install(&plan).unwrap();
+        let entry = &plan.files[0];
+        let parent = entry.path.parent().unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = uninstall(&plan);
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "a failed removal must not report success");
+        assert!(entry.path.exists());
     }
 
     #[test]
