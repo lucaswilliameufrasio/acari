@@ -7,8 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -60,36 +60,190 @@ pub fn explore(
 
 const MAX_ENTRIES: usize = 32_768;
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(2);
+const POOL_THREADS: usize = 4;
+/// Generations a pool may keep around while their abandoned syscalls still
+/// run. Each holds `POOL_THREADS` workers, so this bounds the threads that a
+/// stuck filesystem can cost to `POOL_THREADS * (MAX_RETIRED + 1)`.
+const MAX_RETIRED: usize = 2;
 
-/// Run a blocking path operation on the bounded pool and stop waiting after
-/// `timeout`. A filesystem that blocks on resolution or metadata then leaves
-/// the caller free instead of pinning the scan (and the MCP worker) forever.
-fn run_bounded<T: Send + 'static>(
-    pool: &ThreadPool,
-    timeout: Duration,
-    cancel: &Arc<AtomicBool>,
-    task: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let (send, recv) = std::sync::mpsc::sync_channel(1);
-    let deadline = Instant::now() + timeout;
-    let flag = Arc::clone(cancel);
-    pool.spawn(move || {
-        // A job queued behind blocked work must not run once its caller has
-        // already given up: dropping it here frees the slot immediately
-        // instead of feeding a channel nobody reads.
-        if flag.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            return;
+const JOB_RUNNING: u8 = 0;
+const JOB_FINISHED: u8 = 1;
+const JOB_ABANDONED: u8 = 2;
+
+/// One unit of blocking filesystem work. Its state tells the worker whether
+/// the caller already gave up, so a slot that comes back late is returned to
+/// the pool instead of being counted as lost forever.
+struct JobTicket {
+    state: std::sync::atomic::AtomicU8,
+    generation: Arc<PoolGeneration>,
+}
+
+impl JobTicket {
+    fn finish(&self) {
+        self.generation.live.fetch_sub(1, Ordering::AcqRel);
+        if self.state.swap(JOB_FINISHED, Ordering::AcqRel) == JOB_ABANDONED {
+            self.generation.abandoned.fetch_sub(1, Ordering::AcqRel);
         }
-        let _ = send.send(task());
-    });
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
+    }
+
+    fn abandon(&self) {
+        if self
+            .state
+            .compare_exchange(
+                JOB_RUNNING,
+                JOB_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.generation.abandoned.fetch_add(1, Ordering::AcqRel);
         }
-        match recv.recv_timeout(Duration::from_millis(25)) {
-            Ok(value) => return Some(value),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-            Err(_) => return None,
+    }
+}
+
+/// A scheduled blocking call, plus the deadline the caller promised to wait
+/// for it.
+struct JobHandle {
+    deadline: Instant,
+    ticket: Arc<JobTicket>,
+}
+
+impl JobHandle {
+    fn abandon(&self) {
+        self.ticket.abandon();
+    }
+}
+
+/// One set of workers and the counters that describe it: `live` jobs still
+/// owned by a thread and `abandoned` jobs whose caller stopped waiting.
+struct PoolGeneration {
+    pool: ThreadPool,
+    live: AtomicUsize,
+    abandoned: AtomicUsize,
+}
+
+impl PoolGeneration {
+    fn new(threads: usize) -> Self {
+        Self {
+            pool: ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("acari-explore-{i}"))
+                .build()
+                .expect("explore I/O pool"),
+            live: AtomicUsize::new(0),
+            abandoned: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Process-wide pool for blocking path operations.
+///
+/// A request that gives up stops waiting after `DIRECTORY_TIMEOUT` instead of
+/// pinning the scan (and the MCP worker). A syscall that never returns still
+/// owns its worker, so once the abandoned ones would consume every slot the
+/// pool hands new work to a fresh generation: the stuck workers stay behind in
+/// a retired generation instead of starving unrelated operations. Drained
+/// generations are dropped and their capacity reused, and when the budget is
+/// genuinely spent the pool fails fast rather than queueing work behind a
+/// syscall that can only time out.
+struct ExplorePool {
+    threads: usize,
+    state: Mutex<PoolState>,
+}
+
+struct PoolState {
+    current: Arc<PoolGeneration>,
+    retired: Vec<Arc<PoolGeneration>>,
+}
+
+impl ExplorePool {
+    fn new(threads: usize) -> Self {
+        Self {
+            threads,
+            state: Mutex::new(PoolState {
+                current: Arc::new(PoolGeneration::new(threads)),
+                retired: Vec::new(),
+            }),
+        }
+    }
+
+    fn acquire(&self) -> Option<Arc<PoolGeneration>> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let lost = state.current.abandoned.load(Ordering::Acquire);
+        if lost < self.threads.saturating_sub(1).max(1) {
+            return Some(Arc::clone(&state.current));
+        }
+        // Only generations with nothing left to wait for can be joined and
+        // dropped; the rest keep their worker until the blocking call returns.
+        state.retired.retain(|generation| {
+            generation.abandoned.load(Ordering::Acquire) > 0
+                || generation.live.load(Ordering::Acquire) > 0
+        });
+        if state.retired.len() < MAX_RETIRED {
+            let fresh = Arc::new(PoolGeneration::new(self.threads));
+            let previous = std::mem::replace(&mut state.current, fresh);
+            state.retired.push(previous);
+            return Some(Arc::clone(&state.current));
+        }
+        if lost < self.threads {
+            // One worker is still expected to come back, so the job waits in
+            // its own generation rather than being refused outright.
+            return Some(Arc::clone(&state.current));
+        }
+        None
+    }
+
+    fn schedule(
+        &self,
+        timeout: Duration,
+        cancel: &Arc<AtomicBool>,
+        job: impl FnOnce(Instant) + Send + 'static,
+    ) -> Option<JobHandle> {
+        let generation = self.acquire()?;
+        let deadline = Instant::now() + timeout;
+        let ticket = Arc::new(JobTicket {
+            state: std::sync::atomic::AtomicU8::new(JOB_RUNNING),
+            generation: Arc::clone(&generation),
+        });
+        generation.live.fetch_add(1, Ordering::AcqRel);
+        let worker_ticket = Arc::clone(&ticket);
+        let flag = Arc::clone(cancel);
+        generation.pool.spawn(move || {
+            // A job queued behind blocked work must not run once its caller
+            // has already given up: skipping it here avoids feeding a channel
+            // nobody reads and returns the slot as soon as it is granted.
+            if !flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                job(deadline);
+            }
+            worker_ticket.finish();
+        });
+        Some(JobHandle { deadline, ticket })
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        cancel: &Arc<AtomicBool>,
+        task: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let handle = self.schedule(timeout, cancel, move |_| {
+            let _ = send.send(task());
+        })?;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            match recv.recv_timeout(Duration::from_millis(25)) {
+                Ok(value) => return Some(value),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if Instant::now() < handle.deadline => {}
+                Err(_) => {
+                    handle.abandon();
+                    return None;
+                }
+            }
         }
     }
 }
@@ -184,15 +338,10 @@ pub fn explore_cancellable(
     let mut seen_inodes = HashSet::new();
     let mut counter = ExploreProgress::default();
     // A blocked OS read cannot be interrupted portably. Keep a bounded process-wide
-    // pool so abandoning a request never waits for that syscall or leaks new threads.
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        ThreadPoolBuilder::new()
-            .num_threads(4)
-            .thread_name(|i| format!("acari-explore-{i}"))
-            .build()
-            .expect("explore I/O pool")
-    });
+    // pool so abandoning a request never waits for that syscall, and let the pool
+    // retire the workers a stuck syscall holds so they cannot starve the scan.
+    static POOL: std::sync::OnceLock<ExplorePool> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| ExplorePool::new(POOL_THREADS));
     // Canonicalise and sort shallowest first so a parent given after its
     // child still wins and the child is not walked twice.
     let mut canonical: Vec<PathBuf> = Vec::new();
@@ -205,7 +354,7 @@ pub fn explore_cancellable(
             data.errors += 1;
             continue;
         }
-        let Some(resolved) = run_bounded(pool, DIRECTORY_TIMEOUT, &cancel, {
+        let Some(resolved) = pool.run(DIRECTORY_TIMEOUT, &cancel, {
             let root = root.clone();
             move || root.canonicalize()
         }) else {
@@ -229,22 +378,20 @@ pub fn explore_cancellable(
     canonical.sort_by_key(|r| r.components().count());
 
     for root in canonical {
-        let Some((dataless_on_path, is_dir, root_device)) =
-            run_bounded(pool, DIRECTORY_TIMEOUT, &cancel, {
-                let root = root.clone();
-                move || {
-                    let dataless_on_path = root
-                        .ancestors()
-                        .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| dataless(&m)));
-                    let metadata = std::fs::symlink_metadata(&root).ok();
-                    (
-                        dataless_on_path,
-                        metadata.as_ref().is_some_and(std::fs::Metadata::is_dir),
-                        metadata.as_ref().and_then(metadata_device),
-                    )
-                }
-            })
-        else {
+        let Some((dataless_on_path, is_dir, root_device)) = pool.run(DIRECTORY_TIMEOUT, &cancel, {
+            let root = root.clone();
+            move || {
+                let dataless_on_path = root
+                    .ancestors()
+                    .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| dataless(&m)));
+                let metadata = std::fs::symlink_metadata(&root).ok();
+                (
+                    dataless_on_path,
+                    metadata.as_ref().is_some_and(std::fs::Metadata::is_dir),
+                    metadata.as_ref().and_then(metadata_device),
+                )
+            }
+        }) else {
             if cancel.load(Ordering::Relaxed) {
                 return data;
             }
@@ -284,17 +431,20 @@ pub fn explore_cancellable(
                 && let Some(dir) = pending.pop()
             {
                 let (send, recv) = std::sync::mpsc::sync_channel(1);
-                let deadline = Instant::now() + DIRECTORY_TIMEOUT;
                 let path = dir.clone();
                 let flag = cancel.clone();
-                pool.spawn(move || {
-                    if !flag.load(Ordering::Relaxed) && Instant::now() < deadline {
-                        let _ = send.send(list_directory(&path, root_dev, deadline, &flag));
-                    }
-                });
-                in_flight.push_back((dir, deadline, recv));
+                let Some(handle) = pool.schedule(DIRECTORY_TIMEOUT, &cancel, move |deadline| {
+                    let _ = send.send(list_directory(&path, root_dev, deadline, &flag));
+                }) else {
+                    // The pool has no slot that could finish: report the
+                    // directory instead of queueing forever.
+                    data.unmeasured_paths.insert(dir);
+                    data.errors += 1;
+                    continue;
+                };
+                in_flight.push_back((dir, handle, recv));
             }
-            let (dir, deadline, recv) = in_flight.pop_front().expect("scheduled directory");
+            let (dir, handle, recv) = in_flight.pop_front().expect("scheduled directory");
             let entries = loop {
                 if cancel.load(Ordering::Relaxed) {
                     return data;
@@ -310,11 +460,14 @@ pub fn explore_cancellable(
                         break Vec::new();
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        if Instant::now() < deadline =>
+                        if Instant::now() < handle.deadline =>
                     {
                         continue;
                     }
                     Err(_) => {
+                        // The blocking read is still inside the syscall; give
+                        // its slot back so it cannot starve the next roots.
+                        handle.abandon();
                         data.unmeasured_paths.insert(dir.clone());
                         data.errors += 1;
                         break Vec::new();
@@ -540,10 +693,10 @@ mod tests {
 
     #[test]
     fn bounded_operation_gives_up_when_the_task_blocks() {
-        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool = ExplorePool::new(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
-        let result = run_bounded(&pool, Duration::from_millis(20), &cancel, || {
+        let result = pool.run(Duration::from_millis(20), &cancel, || {
             std::thread::sleep(Duration::from_millis(200));
             7
         });
@@ -553,19 +706,20 @@ mod tests {
 
     #[test]
     fn expired_queued_operation_is_discarded_before_it_starts() {
-        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool = ExplorePool::new(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        pool.spawn(move || {
+        let occupied = pool.schedule(Duration::from_secs(5), &cancel, move |_| {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
         });
+        assert!(occupied.is_some());
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
         let ran = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&ran);
-        let timed_out = run_bounded(&pool, Duration::from_millis(30), &cancel, move || {
+        let timed_out = pool.run(Duration::from_millis(30), &cancel, move || {
             flag.store(true, Ordering::Relaxed);
             7
         });
@@ -577,9 +731,48 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!ran.load(Ordering::Relaxed));
 
-        // The slot is available again, so a healthy operation still completes.
-        let healthy = run_bounded(&pool, Duration::from_secs(1), &cancel, || 42);
+        // The abandoned slot was replaced, so a healthy operation completes
+        // instead of queueing behind work that no longer matters.
+        let healthy = pool.run(Duration::from_secs(1), &cancel, || 42);
         assert_eq!(healthy, Some(42));
+    }
+
+    #[test]
+    fn abandoned_resolutions_never_take_every_slot() {
+        let pool = ExplorePool::new(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut releases = Vec::new();
+        // Every parked resolution is abandoned once; the pool must keep
+        // handing work to a fresh worker instead of losing capacity.
+        for round in 0..=MAX_RETIRED {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let scheduled = pool.schedule(Duration::from_secs(5), &cancel, move |_| {
+                let _ = wait.recv();
+            });
+            assert!(
+                scheduled.is_some(),
+                "round {round} must still be accepted by a fresh worker"
+            );
+            assert!(
+                pool.run(Duration::from_millis(20), &cancel, || 1u32)
+                    .is_none(),
+                "round {round} is queued behind the blocked worker"
+            );
+            releases.push(release);
+        }
+        assert!(
+            pool.schedule(Duration::from_secs(5), &cancel, |_| {})
+                .is_none(),
+            "the parked-thread budget must stay bounded"
+        );
+        let started = Instant::now();
+        assert_eq!(pool.run(Duration::from_secs(2), &cancel, || 9u32), None);
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "an exhausted pool fails fast instead of queueing behind a blocked syscall"
+        );
+        drop(releases);
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     #[test]
