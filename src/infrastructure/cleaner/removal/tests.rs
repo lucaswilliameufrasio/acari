@@ -150,6 +150,7 @@ fn clearing_flags_leaves_a_skipped_mount_point_untouched() {
     super::clear_flags_within(
         &target,
         |path, _| Some(u64::from(path.starts_with(&mount))),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         &mut |path| cleared.push(path.to_path_buf()),
     );
 
@@ -184,8 +185,39 @@ fn clearing_flags_never_follows_a_symlink_out_of_the_target() {
     symlink(&outside, target.join("link")).unwrap();
 
     let mut cleared = Vec::new();
-    super::clear_flags_within(&target, |_, _| Some(0), &mut |path| {
-        cleared.push(path.to_path_buf())
+    super::clear_flags_within(
+        &target,
+        |_, _| Some(0),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |path| cleared.push(path.to_path_buf()),
+    );
+
+    assert_eq!(cleared, vec![target.clone()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn clearing_flags_stops_between_entries_when_cancelled() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    fs::create_dir_all(target.join("a")).unwrap();
+    fs::create_dir_all(target.join("b")).unwrap();
+    fs::write(target.join("a/file"), b"x").unwrap();
+    fs::write(target.join("b/file"), b"y").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let mut cleared = Vec::new();
+    super::clear_flags_within(&target, |_, _| None, &cancel, &mut |path| {
+        cleared.push(path.to_path_buf());
+        // A cancelled cleanup must stop sweeping the target instead of
+        // clearing flags over the remaining entries.
+        flag.store(true, Ordering::Relaxed);
     });
 
     assert_eq!(cleared, vec![target.clone()]);
@@ -200,9 +232,14 @@ fn clearing_flags_without_a_known_device_visits_every_entry() {
     fs::write(target.join("sub/file"), b"x").unwrap();
 
     let mut cleared = Vec::new();
-    super::clear_flags_within(&target, |_, _| None, &mut |path| {
-        cleared.push(path.to_path_buf());
-    });
+    super::clear_flags_within(
+        &target,
+        |_, _| None,
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut |path| {
+            cleared.push(path.to_path_buf());
+        },
+    );
 
     assert_eq!(cleared.len(), 3, "{cleared:?}");
     assert!(cleared.contains(&target.join("sub/file")));

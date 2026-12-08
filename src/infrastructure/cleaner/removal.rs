@@ -161,11 +161,13 @@ fn device_of(metadata: &fs::Metadata) -> Option<u64> {
 ///
 /// `chflags -R` would follow removal into a mount point that cleanup
 /// deliberately skipped, so flags are cleared entry by entry instead and a
-/// mount point below the target is left untouched, content included.
+/// mount point below the target is left untouched, content included. A
+/// cancelled cleanup drops out between entries so it stops sweeping the target.
 #[cfg(any(target_os = "macos", test))]
 fn clear_flags_within(
     path: &Path,
     device: impl Fn(&Path, &fs::Metadata) -> Option<u64>,
+    cancel: &Arc<AtomicBool>,
     clear: &mut dyn FnMut(&Path),
 ) {
     let root_device = fs::symlink_metadata(path)
@@ -173,6 +175,9 @@ fn clear_flags_within(
         .and_then(|m| device(path, &m));
     let mut stack = vec![path.to_path_buf()];
     while let Some(current) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let Ok(metadata) = fs::symlink_metadata(&current) else {
             continue;
         };
@@ -328,6 +333,7 @@ fn force_remove_contents_with_progress(
         clear_flags_within(
             path,
             |_: &Path, metadata: &fs::Metadata| device_of(metadata),
+            cancel,
             &mut |entry| {
                 let _ = std::process::Command::new("chflags")
                     .arg("nouchg")
