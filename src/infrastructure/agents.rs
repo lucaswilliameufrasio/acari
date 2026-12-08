@@ -65,7 +65,17 @@ impl Agent {
         match self {
             Agent::ClaudeCode => home.join(".claude.json"),
             Agent::Codex => home.join(".codex/config.toml"),
-            Agent::OpenCode => home.join(".config/opencode/opencode.json"),
+            Agent::OpenCode => {
+                // OpenCode also accepts opencode.jsonc. Edit the file that
+                // actually exists instead of writing a second config file.
+                let dir = home.join(".config/opencode");
+                let jsonc = dir.join("opencode.jsonc");
+                if jsonc.is_file() {
+                    jsonc
+                } else {
+                    dir.join("opencode.json")
+                }
+            }
         }
     }
 }
@@ -466,6 +476,23 @@ mod tests {
             change.apply().unwrap();
         }
         assert!(!status(Agent::ClaudeCode, home).hook);
+    }
+
+    #[test]
+    fn an_existing_jsonc_config_is_the_one_edited_or_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".config/opencode/opencode.jsonc");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{\n  // keep my comments\n  \"model\": \"x\"\n}").unwrap();
+        assert!(plan_mcp_install(Agent::OpenCode, home.path(), Path::new("/a")).is_err());
+        assert!(
+            !home.path().join(".config/opencode/opencode.json").exists(),
+            "a second config file must not be created next to the JSONC one"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\n  // keep my comments\n  \"model\": \"x\"\n}"
+        );
     }
 
     #[test]
