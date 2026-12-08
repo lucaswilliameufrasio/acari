@@ -140,6 +140,42 @@ fn target_clean_error_is_queued_for_modal_display() {
 }
 
 #[test]
+fn a_dry_run_finish_reports_an_estimate_not_a_removal() {
+    let mut rows: Vec<(CleanTarget, TargetState)> = Vec::new();
+    let mut by_name = HashMap::new();
+    let mut finished = 0;
+    let mut total = 0;
+    let mut phase = Phase::Cleaning {
+        completed_targets: 0,
+        total_targets: 1,
+        elapsed_seconds: 0,
+    };
+    let mut status = String::new();
+    let mut popups = VecDeque::new();
+    handle_event(
+        &mut rows,
+        &mut by_name,
+        &mut finished,
+        &mut total,
+        &mut phase,
+        &mut status,
+        AppEvent::CleaningFinished {
+            cleaned_targets: 1,
+            reclaimed_bytes: 12_500_000_000,
+            errors: 0,
+            cancelled: false,
+            volume_free_changes: Vec::new(),
+        },
+        true,
+        Language::English,
+        &mut popups,
+    );
+    assert!(status.starts_with("Dry run finished:"), "{status}");
+    assert!(status.contains("estimated"), "{status}");
+    assert!(!status.contains("removed"), "{status}");
+}
+
+#[test]
 fn error_popup_is_dismissed_only_by_enter_or_escape() {
     let mut popups = VecDeque::from([String::from("failure")]);
 
