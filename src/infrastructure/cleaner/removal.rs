@@ -163,7 +163,21 @@ fn remove_directory_contents(
     progress: &mut dyn FnMut(u64),
     cancel: &Arc<AtomicBool>,
 ) -> RemovalOutcome {
-    let root_device = fs::symlink_metadata(path).ok().and_then(|m| device_of(&m));
+    remove_directory_contents_with(path, remove_root, progress, cancel, |_, metadata| {
+        device_of(metadata)
+    })
+}
+
+fn remove_directory_contents_with(
+    path: &Path,
+    remove_root: bool,
+    progress: &mut dyn FnMut(u64),
+    cancel: &Arc<AtomicBool>,
+    device: impl Fn(&Path, &fs::Metadata) -> Option<u64>,
+) -> RemovalOutcome {
+    let root_device = fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| device(path, &m));
     let mut stack = vec![(path.to_path_buf(), false)];
     let mut outcome = RemovalOutcome::complete(0, 0);
     // A file with several hard links inside the target is one file: count
@@ -225,8 +239,10 @@ fn remove_directory_contents(
                 progress(0);
             } else if child_metadata.is_dir() {
                 // The scanner never counts files on another filesystem, so
-                // cleaning must not cross a mount point either.
-                if root_device.is_some() && device_of(&child_metadata) != root_device {
+                // cleaning must not cross a mount point either. Skipping it
+                // leaves content behind, so the target is not fully cleaned.
+                if root_device.is_some() && device(&child, &child_metadata) != root_device {
+                    outcome.record_failure(&child, 0);
                     continue;
                 }
                 stack.push((child, false));

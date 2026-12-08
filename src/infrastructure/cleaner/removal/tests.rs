@@ -108,6 +108,35 @@ fn cleanup_resolution_requires_identity_to_match_before_and_after_resolution() {
 
 #[cfg(unix)]
 #[test]
+fn mount_point_below_a_preserved_root_marks_cleanup_incomplete() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    let mount = target.join("mnt");
+    fs::create_dir_all(&mount).unwrap();
+    fs::write(target.join("remove.txt"), b"orphan").unwrap();
+    fs::write(mount.join("keep.txt"), b"preserved").unwrap();
+
+    let outcome = super::remove_directory_contents_with(
+        &target,
+        false,
+        &mut |_| {},
+        &Arc::new(AtomicBool::new(false)),
+        |path, _| Some(u64::from(path.ends_with("mnt"))),
+    );
+
+    assert!(!outcome.complete, "a skipped mount leaves content behind");
+    assert_eq!(
+        outcome.failures.failed_paths(),
+        std::slice::from_ref(&mount)
+    );
+    assert_eq!(outcome.errors(), 1);
+    assert!(!target.join("remove.txt").exists());
+    assert_eq!(fs::read(mount.join("keep.txt")).unwrap(), b"preserved");
+}
+
+#[cfg(unix)]
+#[test]
 fn hard_links_inside_a_target_count_their_length_once() {
     use std::sync::{Arc, atomic::AtomicBool};
     let temp = tempfile::tempdir().unwrap();

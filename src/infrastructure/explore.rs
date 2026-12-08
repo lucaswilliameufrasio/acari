@@ -67,14 +67,21 @@ const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(2);
 fn run_bounded<T: Send + 'static>(
     pool: &ThreadPool,
     timeout: Duration,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     task: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     let (send, recv) = std::sync::mpsc::sync_channel(1);
+    let deadline = Instant::now() + timeout;
+    let flag = Arc::clone(cancel);
     pool.spawn(move || {
+        // A job queued behind blocked work must not run once its caller has
+        // already given up: dropping it here frees the slot immediately
+        // instead of feeding a channel nobody reads.
+        if flag.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return;
+        }
         let _ = send.send(task());
     });
-    let deadline = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -198,7 +205,7 @@ pub fn explore_cancellable(
             data.errors += 1;
             continue;
         }
-        let Some(resolved) = run_bounded(pool, DIRECTORY_TIMEOUT, cancel.as_ref(), {
+        let Some(resolved) = run_bounded(pool, DIRECTORY_TIMEOUT, &cancel, {
             let root = root.clone();
             move || root.canonicalize()
         }) else {
@@ -223,7 +230,7 @@ pub fn explore_cancellable(
 
     for root in canonical {
         let Some((dataless_on_path, is_dir, root_device)) =
-            run_bounded(pool, DIRECTORY_TIMEOUT, cancel.as_ref(), {
+            run_bounded(pool, DIRECTORY_TIMEOUT, &cancel, {
                 let root = root.clone();
                 move || {
                     let dataless_on_path = root
@@ -534,7 +541,7 @@ mod tests {
     #[test]
     fn bounded_operation_gives_up_when_the_task_blocks() {
         let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
         let result = run_bounded(&pool, Duration::from_millis(20), &cancel, || {
             std::thread::sleep(Duration::from_millis(200));
@@ -542,6 +549,37 @@ mod tests {
         });
         assert!(result.is_none());
         assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    fn expired_queued_operation_is_discarded_before_it_starts() {
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        pool.spawn(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let timed_out = run_bounded(&pool, Duration::from_millis(30), &cancel, move || {
+            flag.store(true, Ordering::Relaxed);
+            7
+        });
+        assert_eq!(timed_out, None);
+
+        // The queued job is picked up only after its deadline; it must be
+        // dropped without touching the filesystem or the marker.
+        release_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!ran.load(Ordering::Relaxed));
+
+        // The slot is available again, so a healthy operation still completes.
+        let healthy = run_bounded(&pool, Duration::from_secs(1), &cancel, || 42);
+        assert_eq!(healthy, Some(42));
     }
 
     #[test]
