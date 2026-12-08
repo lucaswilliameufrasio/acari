@@ -47,7 +47,10 @@ impl Server {
             .map(|t| (t.name.to_string(), t.clone()))
             .collect();
         self.block_on(async move {
-            let (_tx, mut rx, handle) = start_scan(targets, excludes, priority, false);
+            let (tx, mut rx, handle) = start_scan(targets, excludes, priority, false);
+            // Keep only the worker's sender: if the scan task panics before
+            // ScanFinished, the channel must close instead of blocking recv.
+            drop(tx);
             let mut out = Vec::new();
             while let Some(event) = rx.recv().await {
                 match event {
