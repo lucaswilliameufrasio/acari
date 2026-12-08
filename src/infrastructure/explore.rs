@@ -485,6 +485,25 @@ fn explore_with_pool(
         data.roots.push(root.clone());
         own.entry(root.clone()).or_default();
         let root_dev = root_device;
+        // A scan root may itself be the build folder (e.g. `acari guide
+        // project/target`); classify it like any child before walking.
+        let root_name = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut root_kind = BuildKind::detect(&root_name, |marker| {
+            root.parent()
+                .is_some_and(|parent| parent.join(marker).is_file())
+        });
+        if root_name == "DerivedData" && root.join("Build").is_dir() {
+            root_kind = Some(BuildKind::Swift);
+        }
+        if let Some(kind) = root_kind {
+            data.build_dirs.push(BuildDir {
+                path: root.clone(),
+                kind,
+            });
+        }
 
         let parallelism = match opts.io_priority {
             IoPriority::Low => 1,
@@ -1052,6 +1071,19 @@ mod tests {
             }
         });
         assert_eq!(result.big_files.len(), 1);
+    }
+
+    #[test]
+    fn a_build_directory_used_as_a_root_is_still_classified() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("proj");
+        write(&project.join("Cargo.toml"), 10);
+        write(&project.join("target/debug/big.rlib"), 400_000);
+        let target = project.join("target");
+        let data = explore(std::slice::from_ref(&target), opts(), |_| {});
+        assert_eq!(data.build_dirs.len(), 1);
+        assert_eq!(data.build_dirs[0].path, target);
     }
 
     #[test]
