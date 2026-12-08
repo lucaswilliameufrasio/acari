@@ -359,6 +359,25 @@ fn step_agents(ctx: &mut SetupContext<'_>) {
     }
 }
 
+/// What to do with a reminder after the wizard's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReminderAction {
+    Install,
+    Remove,
+    Keep,
+}
+
+/// A "no" to "installed but inactive: activate it?" means "leave it as it
+/// is". Only an active schedule is removed on a negative answer, so a user
+/// who declines reactivation keeps the files they configured.
+fn reminder_action(want: Option<bool>, installed: bool, active: bool) -> ReminderAction {
+    match want {
+        Some(true) => ReminderAction::Install,
+        Some(false) if installed && active => ReminderAction::Remove,
+        _ => ReminderAction::Keep,
+    }
+}
+
 fn step_reminders(ctx: &mut SetupContext<'_>) {
     use crate::infrastructure::schedule::{self, Job};
 
@@ -417,10 +436,10 @@ fn step_reminders(ctx: &mut SetupContext<'_>) {
             }
         };
         let want = confirm_external(ctx.prompter, question, lang);
-        let changes = match (want, installed) {
-            (Some(true), _) => schedule::plan_install(&home, job, &exe),
-            (Some(false), true) => schedule::plan_remove(&home, job),
-            _ => Vec::new(),
+        let changes = match reminder_action(want, installed, active) {
+            ReminderAction::Install => schedule::plan_install(&home, job, &exe),
+            ReminderAction::Remove => schedule::plan_remove(&home, job),
+            ReminderAction::Keep => Vec::new(),
         };
         apply_changes(ctx, &changes);
     }
@@ -699,6 +718,25 @@ mod tests {
         assert!(!c.external_changed);
         assert_eq!(fs::read_to_string(&settings).unwrap(), before_settings);
         assert_eq!(fs::read_to_string(&mcp).unwrap(), before_mcp);
+    }
+
+    #[test]
+    fn reminder_answers_distinguish_active_from_inactive_schedules() {
+        assert_eq!(
+            reminder_action(Some(false), true, false),
+            ReminderAction::Keep,
+            "declining reactivation must not delete an inactive schedule"
+        );
+        assert_eq!(
+            reminder_action(Some(false), true, true),
+            ReminderAction::Remove,
+            "declining to keep an active schedule removes it"
+        );
+        assert_eq!(reminder_action(None, true, false), ReminderAction::Keep);
+        assert_eq!(
+            reminder_action(Some(true), false, false),
+            ReminderAction::Install
+        );
     }
 
     #[test]
