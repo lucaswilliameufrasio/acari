@@ -307,7 +307,9 @@ impl ExplorePool {
 }
 
 fn protected(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == "CloudStorage")
+    // Only macOS's provider mount point is protected: an ordinary project
+    // folder that happens to be named CloudStorage must stay visible.
+    path.ends_with("Library/CloudStorage")
         || path.ends_with("Library/Developer/CoreSimulator/Devices")
         || path.ends_with("Library/Application Support/FileProvider")
         || (path.ends_with("data")
@@ -1023,6 +1025,18 @@ mod tests {
         let direct = explore(std::slice::from_ref(&data), opts(), |_| {});
         assert!(direct.unmeasured_paths.contains(&data));
         assert!(direct.big_files.is_empty());
+    }
+
+    #[test]
+    fn a_project_folder_named_cloud_storage_is_not_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("project/CloudStorage");
+        write(&folder.join("large"), 400_000);
+        let result = explore(std::slice::from_ref(&root), opts(), |_| {});
+        assert_eq!(result.dirs[&root].files, 1);
+        assert_eq!(result.big_files[0].path, folder.join("large"));
+        assert!(result.unmeasured_paths.is_empty());
     }
 
     #[test]
