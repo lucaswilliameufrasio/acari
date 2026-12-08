@@ -87,6 +87,13 @@ impl JobTicket {
     }
 
     fn abandon(&self) {
+        // Count the abandonment *before* publishing the state: a `finish` that
+        // observes `JOB_ABANDONED` decrements the same counter, so incrementing
+        // afterwards would let both sides adjust it and drive the `usize` below
+        // zero. If this caller did not own the transition it takes the
+        // increment back, which stays balanced even against a concurrent
+        // `finish`.
+        self.generation.abandoned.fetch_add(1, Ordering::AcqRel);
         if self
             .state
             .compare_exchange(
@@ -95,9 +102,9 @@ impl JobTicket {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_err()
         {
-            self.generation.abandoned.fetch_add(1, Ordering::AcqRel);
+            self.generation.abandoned.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -112,6 +119,53 @@ struct JobHandle {
 impl JobHandle {
     fn abandon(&self) {
         self.ticket.abandon();
+    }
+}
+
+/// Result of reading one directory on the pool.
+type DirectoryRead = std::io::Result<Vec<(PathBuf, Entry)>>;
+
+/// The directory reads a walk is still waiting for.
+///
+/// Dropping the queue — a cancelled or failed walk — marks every read that has
+/// not come back yet as abandoned, so a syscall that never returns cannot keep
+/// its worker accounted as live work.
+#[derive(Default)]
+struct InFlight {
+    queue:
+        std::collections::VecDeque<(PathBuf, JobHandle, std::sync::mpsc::Receiver<DirectoryRead>)>,
+}
+
+impl InFlight {
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn push(
+        &mut self,
+        dir: PathBuf,
+        handle: JobHandle,
+        recv: std::sync::mpsc::Receiver<DirectoryRead>,
+    ) {
+        self.queue.push_back((dir, handle, recv));
+    }
+
+    fn pop_front(
+        &mut self,
+    ) -> Option<(PathBuf, JobHandle, std::sync::mpsc::Receiver<DirectoryRead>)> {
+        self.queue.pop_front()
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        for (_, handle, _) in &self.queue {
+            handle.abandon();
+        }
     }
 }
 
@@ -233,6 +287,10 @@ impl ExplorePool {
         })?;
         loop {
             if cancel.load(Ordering::Relaxed) {
+                // The task may still be inside its blocking call: give the slot
+                // back as abandoned so a cancelled request never keeps a worker
+                // counted as live work that the pool cannot retire.
+                handle.abandon();
                 return None;
             }
             match recv.recv_timeout(Duration::from_millis(25)) {
@@ -331,17 +389,27 @@ pub fn explore_cancellable(
     roots: &[PathBuf],
     opts: ExploreOptions,
     cancel: Arc<AtomicBool>,
+    progress: impl FnMut(ExploreProgress),
+) -> ExploreData {
+    // A blocked OS read cannot be interrupted portably. Keep a bounded process-wide
+    // pool so abandoning a request never waits for that syscall, and let the pool
+    // retire the workers a stuck syscall holds so they cannot starve the scan.
+    static POOL: std::sync::OnceLock<ExplorePool> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| ExplorePool::new(POOL_THREADS));
+    explore_with_pool(pool, roots, opts, cancel, progress)
+}
+
+fn explore_with_pool(
+    pool: &ExplorePool,
+    roots: &[PathBuf],
+    opts: ExploreOptions,
+    cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(ExploreProgress),
 ) -> ExploreData {
     let mut data = ExploreData::default();
     let mut own: HashMap<PathBuf, Own> = HashMap::new();
     let mut seen_inodes = HashSet::new();
     let mut counter = ExploreProgress::default();
-    // A blocked OS read cannot be interrupted portably. Keep a bounded process-wide
-    // pool so abandoning a request never waits for that syscall, and let the pool
-    // retire the workers a stuck syscall holds so they cannot starve the scan.
-    static POOL: std::sync::OnceLock<ExplorePool> = std::sync::OnceLock::new();
-    let pool = POOL.get_or_init(|| ExplorePool::new(POOL_THREADS));
     // Canonicalise and sort shallowest first so a parent given after its
     // child still wins and the child is not walked twice.
     let mut canonical: Vec<PathBuf> = Vec::new();
@@ -422,7 +490,7 @@ pub fn explore_cancellable(
             IoPriority::High => 4,
         };
         let mut pending = vec![root.clone()];
-        let mut in_flight = std::collections::VecDeque::new();
+        let mut in_flight = InFlight::default();
         while !pending.is_empty() || !in_flight.is_empty() {
             if cancel.load(Ordering::Relaxed) {
                 return data;
@@ -442,11 +510,18 @@ pub fn explore_cancellable(
                     data.errors += 1;
                     continue;
                 };
-                in_flight.push_back((dir, handle, recv));
+                in_flight.push(dir, handle, recv);
             }
-            let (dir, handle, recv) = in_flight.pop_front().expect("scheduled directory");
+            // The fill loop only leaves the queue empty once every remaining
+            // directory was reported, so a drained queue means the walk is done.
+            let Some((dir, handle, recv)) = in_flight.pop_front() else {
+                break;
+            };
             let entries = loop {
                 if cancel.load(Ordering::Relaxed) {
+                    // Stop waiting and hand this read back as abandoned; the
+                    // queue drop marks the rest the same way.
+                    handle.abandon();
                     return data;
                 }
                 match recv.recv_timeout(Duration::from_millis(25)) {
@@ -771,6 +846,159 @@ mod tests {
             started.elapsed() < Duration::from_millis(250),
             "an exhausted pool fails fast instead of queueing behind a blocked syscall"
         );
+        drop(releases);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    fn current_generation(pool: &ExplorePool) -> Arc<PoolGeneration> {
+        let state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
+        Arc::clone(&state.current)
+    }
+
+    fn wait_until_idle(generation: &PoolGeneration) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if generation.live.load(Ordering::Acquire) == 0
+                && generation.abandoned.load(Ordering::Acquire) == 0
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "pool did not settle: live={}, abandoned={}",
+            generation.live.load(Ordering::Acquire),
+            generation.abandoned.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn cancelling_a_waiting_operation_hands_its_slot_back_as_abandoned() {
+        let pool = ExplorePool::new(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let generation = current_generation(&pool);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // Occupy the only worker with a healthy job that is still running.
+        let occupied = pool.schedule(Duration::from_secs(5), &cancel, move |_| {
+            let _ = release_rx.recv();
+        });
+        assert!(occupied.is_some());
+
+        // The caller gives up while its job still waits for the worker.
+        let run_cancel = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let flag = Arc::clone(&run_cancel);
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                flag.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(pool.run(Duration::from_secs(5), &run_cancel, || 7u32), None);
+        });
+        assert_eq!(
+            generation.abandoned.load(Ordering::Acquire),
+            1,
+            "a cancelled wait must be accounted as abandoned, not left as live work"
+        );
+
+        drop(release_tx);
+        wait_until_idle(&generation);
+    }
+
+    #[test]
+    fn dropping_the_in_flight_queue_abandons_unreturned_reads() {
+        let pool = ExplorePool::new(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let generation = current_generation(&pool);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let handle = pool
+            .schedule(Duration::from_secs(5), &cancel, move |_| {
+                let _ = release_rx.recv();
+                let read: DirectoryRead = Ok(Vec::new());
+                let _ = send.send(read);
+            })
+            .expect("the empty pool accepts one read");
+        {
+            let mut in_flight = InFlight::default();
+            in_flight.push(PathBuf::from("/cancelled"), handle, recv);
+            assert_eq!(in_flight.len(), 1);
+        }
+        assert_eq!(
+            generation.abandoned.load(Ordering::Acquire),
+            1,
+            "dropping the queue must hand every pending read back as abandoned"
+        );
+
+        drop(release_tx);
+        wait_until_idle(&generation);
+    }
+
+    #[test]
+    fn abandoning_a_ticket_twice_counts_one_abandonment() {
+        let pool = ExplorePool::new(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let generation = current_generation(&pool);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = pool
+            .schedule(Duration::from_secs(5), &cancel, move |_| {
+                let _ = release_rx.recv();
+            })
+            .expect("the empty pool accepts one job");
+
+        handle.abandon();
+        handle.abandon();
+        assert_eq!(
+            generation.abandoned.load(Ordering::Acquire),
+            1,
+            "the state and the counter must move together"
+        );
+
+        drop(release_tx);
+        wait_until_idle(&generation);
+    }
+
+    #[test]
+    fn exhausted_pool_reports_roots_instead_of_panicking() {
+        let pool = ExplorePool::new(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut releases = Vec::new();
+        // Park every generation the pool may keep, so it refuses new work.
+        for round in 0..=MAX_RETIRED {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            assert!(
+                pool.schedule(Duration::from_secs(5), &cancel, move |_| {
+                    let _ = wait.recv();
+                })
+                .is_some(),
+                "round {round} must still be accepted by a fresh worker"
+            );
+            assert!(
+                pool.run(Duration::from_millis(20), &cancel, || 1u32)
+                    .is_none()
+            );
+            releases.push(release);
+        }
+        assert!(
+            pool.schedule(Duration::from_secs(5), &cancel, |_| {})
+                .is_none()
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write(&root.join("file.bin"), 400_000);
+        let data = explore_with_pool(
+            &pool,
+            std::slice::from_ref(&root),
+            opts(),
+            Arc::clone(&cancel),
+            |_| {},
+        );
+
+        assert_eq!(data.errors, 1);
+        assert!(data.unmeasured_paths.contains(&root));
+        assert!(data.big_files.is_empty());
+        assert!(data.dirs.is_empty());
+
         drop(releases);
         std::thread::sleep(Duration::from_millis(50));
     }

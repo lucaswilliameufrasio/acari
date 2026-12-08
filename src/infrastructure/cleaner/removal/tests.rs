@@ -225,6 +225,38 @@ fn clearing_flags_stops_between_entries_when_cancelled() {
 
 #[cfg(unix)]
 #[test]
+fn clearing_flags_stops_listing_a_directory_when_cancelled() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let wide = temp.path().join("wide");
+    fs::create_dir_all(&wide).unwrap();
+    for index in 0..8 {
+        fs::write(wide.join(format!("{index}")), b"x").unwrap();
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let mut queued = Vec::new();
+    let finished = super::read_children_into(&wide, &cancel, |child| {
+        queued.push(child);
+        // Cancellation arrives while the directory is still being read.
+        flag.store(true, Ordering::Relaxed);
+    });
+
+    assert!(!finished, "a cancelled read must be reported to the caller");
+    assert_eq!(
+        queued.len(),
+        1,
+        "the remaining entries must not be queued: {queued:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn clearing_flags_without_a_known_device_visits_every_entry() {
     let temp = tempfile::tempdir().unwrap();
     let target = temp.path().join("target");

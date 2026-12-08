@@ -157,6 +157,29 @@ fn device_of(metadata: &fs::Metadata) -> Option<u64> {
     }
 }
 
+/// Read the entries of `dir`, handing each path to `visit`. Stops as soon as
+/// the cleanup is cancelled and reports it, so a wide directory is not fully
+/// queued for a sweep that cannot finish.
+#[cfg(any(target_os = "macos", test))]
+fn read_children_into(
+    dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut visit: impl FnMut(PathBuf),
+) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        if let Ok(entry) = entry {
+            visit(entry.path());
+        }
+    }
+    true
+}
+
 /// Clear immutable flags below `path` without leaving the target's filesystem.
 ///
 /// `chflags -R` would follow removal into a mount point that cleanup
@@ -194,8 +217,10 @@ fn clear_flags_within(
             continue;
         }
         clear(&current);
-        if is_directory && let Ok(entries) = fs::read_dir(&current) {
-            stack.extend(entries.flatten().map(|entry| entry.path()));
+        if is_directory && !read_children_into(&current, cancel, |child| stack.push(child)) {
+            // Cancelled while listing a wide directory: stop instead of
+            // queueing every remaining entry for a sweep that cannot finish.
+            return;
         }
     }
 }
