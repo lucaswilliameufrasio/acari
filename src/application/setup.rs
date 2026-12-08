@@ -250,7 +250,6 @@ pub fn acari_executable() -> PathBuf {
 }
 
 fn apply_changes(ctx: &mut SetupContext<'_>, changes: &[agents::Change]) -> bool {
-    let mut ok = true;
     if !changes.is_empty() {
         ctx.external_changed = true;
     }
@@ -259,10 +258,12 @@ fn apply_changes(ctx: &mut SetupContext<'_>, changes: &[agents::Change]) -> bool
             .say(&format!("      {}", change.describe(&ctx.home)));
         if let Err(e) = change.apply() {
             ctx.prompter.say(&format!("      ! {e}"));
-            ok = false;
+            // Later steps may depend on this one (a timer must not be enabled
+            // after its unit failed to be written), so stop the plan here.
+            return false;
         }
     }
-    ok
+    true
 }
 
 fn step_agents(ctx: &mut SetupContext<'_>) {
@@ -705,6 +706,29 @@ mod tests {
         assert_eq!(c.cfg.alerts.min_free_percent, 10.0);
         assert_eq!(c.cfg.alerts.min_free_gb, 50);
         assert_eq!(c.cfg.alerts.fast_fill_gb, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_changes_stops_after_a_failed_step() {
+        let home = fixture_home();
+        let mut p = Scripted::new(&[]);
+        let mut c = ctx(home.path(), &mut p);
+        let second = home.path().join("second.txt");
+        let changes = vec![
+            agents::Change::Run {
+                program: "false".into(),
+                args: Vec::new(),
+                allow_failure: false,
+            },
+            agents::Change::WriteFile {
+                path: second.clone(),
+                content: "must not be written".into(),
+                summary: "second step".into(),
+            },
+        ];
+        assert!(!apply_changes(&mut c, &changes));
+        assert!(!second.exists(), "a step after the failure must not run");
     }
 
     #[test]
