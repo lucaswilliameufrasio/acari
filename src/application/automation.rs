@@ -240,7 +240,8 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
         let path = target.resolved_path();
         if !path.try_exists()? {
             results.push(json!({
-                "target": target.name, "estimated_bytes": 0, "freed": 0, "removed_logical_bytes": 0,
+                "target": target.name, "estimated_bytes": 0, "freed": 0,
+                "removed_logical_bytes": options.apply.then_some(0),
                 "volume_free_change_bytes": null, "error": null,
                 "failed_paths": [], "failed_bytes": 0, "failed_paths_total": 0, "failed_paths_truncated": false,
             }));
@@ -292,7 +293,8 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
         results.push(json!({
             // `freed` is a deprecated alias of removed_logical_bytes.
             "target": target.name, "estimated_bytes": scan.bytes, "freed": freed,
-            "removed_logical_bytes": freed, "volume_free_change_bytes": volume_free_change_bytes, "error": issue,
+            "removed_logical_bytes": options.apply.then_some(freed),
+            "volume_free_change_bytes": volume_free_change_bytes, "error": issue,
             "failed_paths": failures.failed_paths(), "failed_bytes": failures.failed_bytes,
             "failed_paths_total": failures.failed_paths_total(),
             "failed_paths_truncated": failures.failed_paths_truncated(),
