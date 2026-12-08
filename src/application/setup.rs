@@ -516,11 +516,14 @@ fn step_projects(ctx: &mut SetupContext<'_>) -> Result<()> {
     let suggestions: Vec<PathBuf> = target_config::suggested_project_roots(&ctx.home)
         .into_iter()
         .filter(|path| {
-            !ctx.cfg
-                .project_scan
-                .roots
-                .iter()
-                .any(|r| Path::new(r) == path.as_path())
+            // A root the user just removed must not come back as a suggestion.
+            !current.iter().any(|r| Path::new(r) == path.as_path())
+                && !ctx
+                    .cfg
+                    .project_scan
+                    .roots
+                    .iter()
+                    .any(|r| Path::new(r) == path.as_path())
         })
         .collect();
     for path in suggestions {
@@ -715,5 +718,22 @@ mod tests {
         run_steps(&mut c, &[SetupStep::Projects]).unwrap();
         assert!(c.cfg.project_scan.roots.is_empty());
         assert!(c.changed);
+    }
+
+    #[test]
+    fn a_removed_root_is_not_offered_again_as_a_suggestion() {
+        let home = fixture_home();
+        let mut p = Scripted::new(&[Some("n"), Some(""), Some("")]);
+        let mut c = ctx(home.path(), &mut p);
+        c.cfg
+            .add_project_root(&home.path().join("projects").display().to_string())
+            .unwrap();
+        run_steps(&mut c, &[SetupStep::Projects]).unwrap();
+        let roots = &c.cfg.project_scan.roots;
+        assert!(
+            !roots.iter().any(|r| r.ends_with("projects")),
+            "the root the user removed came back: {roots:?}"
+        );
+        assert!(roots.iter().any(|r| r.ends_with("code")), "{roots:?}");
     }
 }
