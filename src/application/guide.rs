@@ -406,6 +406,38 @@ mod tests {
     }
 
     #[test]
+    fn a_build_outside_the_configured_roots_points_to_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("app");
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(project.join("target/debug/big"), vec![1u8; 3_000_000]).unwrap();
+
+        let mut cfg = TargetConfig::default();
+        cfg.project_scan.roots = vec![root.join("elsewhere").display().to_string()];
+
+        let opts = GuideOptions {
+            paths: vec![root.clone()],
+            min_bytes: 1_000_000,
+            stale_days: 0,
+            show_progress: false,
+            ..GuideOptions::default()
+        };
+        let report = build_report(&opts, &cfg, Language::English);
+        let step = report
+            .next_steps
+            .iter()
+            .find(|s| s.title.starts_with("Delete"))
+            .expect("stale build step");
+        assert_eq!(
+            step.command.as_deref(),
+            Some("acari setup"),
+            "acari project would not reach a build outside the roots"
+        );
+    }
+
+    #[test]
     fn report_explains_a_project_tree_end_to_end() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();

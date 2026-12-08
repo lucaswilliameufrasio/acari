@@ -483,6 +483,12 @@ fn next_steps(
     lang: Language,
 ) -> Vec<NextStep> {
     let mut steps = Vec::new();
+    let covered_by_config = |path: &Path| {
+        cfg.project_scan
+            .roots
+            .iter()
+            .any(|root| path.starts_with(crate::domain::expand_tilde(root)))
+    };
 
     // 1. Stale project builds: the cheapest big win.
     let stale: Vec<&Finding> = findings
@@ -508,16 +514,17 @@ fn next_steps(
                 format_bytes(bytes)
             ),
         };
-        let command = if cfg.project_scan.roots.is_empty() {
-            Some("acari setup".to_string())
-        } else {
+        let command = if stale.iter().all(|f| covered_by_config(&f.path)) {
             Some("acari project".to_string())
+        } else {
+            // `acari project` only scans configured roots; point the user to
+            // add the folders that actually hold the builds first.
+            Some("acari setup".to_string())
         };
         steps.push(NextStep { title, command });
-    } else if cfg.project_scan.roots.is_empty()
-        && findings
-            .iter()
-            .any(|f| f.category == Category::ProjectBuilds)
+    } else if findings
+        .iter()
+        .any(|f| f.category == Category::ProjectBuilds && !covered_by_config(&f.path))
     {
         steps.push(NextStep {
             title: tr(
