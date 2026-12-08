@@ -104,6 +104,16 @@ impl Server {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cfg = target_config::load_config();
+        // The scan applies these filters, but removal deletes the whole
+        // target. Refuse execution so an excluded file is never deleted
+        // without appearing in the preview (the same rule `acari ensure`
+        // applies to filtered scans).
+        if !dry_run && !cfg.scan.exclude_patterns.is_empty() {
+            return Err(
+                "clean_targets cannot remove a target while scan.exclude_patterns is set: excluded files would be deleted without being measured. Clear the exclusions or clean a target without excluded entries."
+                    .into(),
+            );
+        }
         let targets = prepare_targets(&names, &[], &cfg.custom_targets);
         let mut refused = Vec::new();
         let mut allowed = Vec::new();

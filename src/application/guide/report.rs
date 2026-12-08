@@ -56,7 +56,9 @@ fn known_targets(cfg: &TargetConfig) -> Vec<KnownTarget> {
                 name: t.name.to_string(),
                 path,
                 description: t.description.to_string(),
-                dangerous: t.is_dangerous(),
+                // A user-defined path is not a cache acari knows how to
+                // regenerate, so it must never be offered as a safe cleanup.
+                dangerous: t.is_dangerous() || t.is_custom(),
             })
         })
         .collect()
@@ -611,4 +613,33 @@ fn display_or_label(f: &Finding, home: &Path) -> String {
 
 fn quote_arg(raw: &str) -> String {
     insights::shell_quote(Path::new(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::target_config::CustomTargetEntry;
+
+    #[test]
+    fn custom_targets_are_never_presented_as_safe_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let cfg = TargetConfig {
+            custom_targets: vec![CustomTargetEntry {
+                name: "My data".into(),
+                path: path.display().to_string(),
+                description: "user data".into(),
+            }],
+            ..TargetConfig::default()
+        };
+        let targets = known_targets(&cfg);
+        let custom = targets
+            .iter()
+            .find(|t| t.name == "My data")
+            .expect("custom target is reported");
+        assert!(
+            custom.dangerous,
+            "a custom target is not a regenerable cache"
+        );
+    }
 }

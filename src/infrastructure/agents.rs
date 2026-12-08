@@ -136,17 +136,17 @@ fn has_hook(hooks: Option<&Value>) -> bool {
         .is_some_and(|groups| groups.iter().any(group_is_acari))
 }
 
+fn hook_is_acari(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.contains("acari") && c.contains(HOOK_MARKER))
+}
+
 fn group_is_acari(group: &Value) -> bool {
     group
         .get("hooks")
         .and_then(Value::as_array)
-        .is_some_and(|hooks| {
-            hooks.iter().any(|h| {
-                h.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c.contains("acari") && c.contains(HOOK_MARKER))
-            })
-        })
+        .is_some_and(|hooks| hooks.iter().any(hook_is_acari))
 }
 
 pub use super::changes::Change;
@@ -311,7 +311,20 @@ pub fn set_hook(root: &mut Map<String, Value>, command: Option<&str>) {
         *session = Value::Array(Vec::new());
     }
     let groups = session.as_array_mut().expect("array");
-    groups.retain(|g| !group_is_acari(g));
+    // Remove only acari's own commands; a group shared with other hooks must
+    // survive. Drop the group only when acari was its only command.
+    let mut kept = Vec::with_capacity(groups.len());
+    for mut group in groups.drain(..) {
+        if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            let before = hooks.len();
+            hooks.retain(|hook| !hook_is_acari(hook));
+            if hooks.len() != before && hooks.is_empty() {
+                continue;
+            }
+        }
+        kept.push(group);
+    }
+    *groups = kept;
     if let Some(command) = command {
         groups.push(json!({
             "matcher": "",
@@ -381,6 +394,37 @@ mod tests {
         set_hook(&mut root, None);
         let groups = root["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["hooks"][0]["command"], "other-tool hook");
+    }
+
+    #[test]
+    fn keeps_other_commands_in_a_shared_hook_group() {
+        let mut root: Map<String, Value> = serde_json::from_str(
+            r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":[
+                {"type":"command","command":"other-tool hook"},
+                {"type":"command","command":"/bin/acari check --hook"}
+            ]}]}}"#,
+        )
+        .unwrap();
+        set_hook(&mut root, Some("/new/acari check --hook"));
+        let groups = root["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "one group per command owner");
+        let commands: Vec<&str> = groups[0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            ["other-tool hook"],
+            "the other command is preserved"
+        );
+        assert_eq!(groups[1]["hooks"][0]["command"], "/new/acari check --hook");
+
+        set_hook(&mut root, None);
+        let groups = root["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "group survives while another hook exists");
         assert_eq!(groups[0]["hooks"][0]["command"], "other-tool hook");
     }
 

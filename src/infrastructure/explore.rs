@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use rayon::ThreadPoolBuilder;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use crate::config::target_config::IoPriority;
 use crate::domain::insights::{BigFile, BuildDir, BuildKind, DirStat, ExploreData, Worktree};
@@ -60,6 +60,32 @@ pub fn explore(
 
 const MAX_ENTRIES: usize = 32_768;
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run a blocking path operation on the bounded pool and stop waiting after
+/// `timeout`. A filesystem that blocks on resolution or metadata then leaves
+/// the caller free instead of pinning the scan (and the MCP worker) forever.
+fn run_bounded<T: Send + 'static>(
+    pool: &ThreadPool,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    pool.spawn(move || {
+        let _ = send.send(task());
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        match recv.recv_timeout(Duration::from_millis(25)) {
+            Ok(value) => return Some(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(_) => return None,
+        }
+    }
+}
 
 fn protected(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == "CloudStorage")
@@ -172,7 +198,18 @@ pub fn explore_cancellable(
             data.errors += 1;
             continue;
         }
-        match root.canonicalize() {
+        let Some(resolved) = run_bounded(pool, DIRECTORY_TIMEOUT, cancel.as_ref(), {
+            let root = root.clone();
+            move || root.canonicalize()
+        }) else {
+            if cancel.load(Ordering::Relaxed) {
+                return data;
+            }
+            data.unmeasured_paths.insert(root.clone());
+            data.errors += 1;
+            continue;
+        };
+        match resolved {
             Ok(root) => canonical.push(root),
             Err(err) => {
                 data.errors += 1;
@@ -185,26 +222,45 @@ pub fn explore_cancellable(
     canonical.sort_by_key(|r| r.components().count());
 
     for root in canonical {
-        if root.ancestors().any(protected)
-            || root
-                .ancestors()
-                .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| dataless(&m)))
-        {
+        let Some((dataless_on_path, is_dir, root_device)) =
+            run_bounded(pool, DIRECTORY_TIMEOUT, cancel.as_ref(), {
+                let root = root.clone();
+                move || {
+                    let dataless_on_path = root
+                        .ancestors()
+                        .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| dataless(&m)));
+                    let metadata = std::fs::symlink_metadata(&root).ok();
+                    (
+                        dataless_on_path,
+                        metadata.as_ref().is_some_and(std::fs::Metadata::is_dir),
+                        metadata.as_ref().and_then(metadata_device),
+                    )
+                }
+            })
+        else {
+            if cancel.load(Ordering::Relaxed) {
+                return data;
+            }
+            data.unmeasured_paths.insert(root);
+            data.errors += 1;
+            continue;
+        };
+        if root.ancestors().any(protected) || dataless_on_path {
             data.unmeasured_paths.insert(root);
             data.errors += 1;
             continue;
         }
-        if !root.is_dir()
+        if !is_dir
             || data
                 .roots
                 .iter()
-                .any(|r| root.starts_with(r) && device_of(r) == device_of(&root))
+                .any(|r| root.starts_with(r) && device_of(r) == root_device)
         {
             continue;
         }
         data.roots.push(root.clone());
         own.entry(root.clone()).or_default();
-        let root_dev = device_of(&root);
+        let root_dev = root_device;
 
         let parallelism = match opts.io_priority {
             IoPriority::Low => 1,
@@ -473,6 +529,19 @@ mod tests {
             keep_dir_min: 0,
             io_priority: IoPriority::Low,
         }
+    }
+
+    #[test]
+    fn bounded_operation_gives_up_when_the_task_blocks() {
+        let pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = run_bounded(&pool, Duration::from_millis(20), &cancel, || {
+            std::thread::sleep(Duration::from_millis(200));
+            7
+        });
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_millis(150));
     }
 
     #[test]

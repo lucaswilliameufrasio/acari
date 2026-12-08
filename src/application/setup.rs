@@ -5,7 +5,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::config::target_config::{self, TargetConfig};
 use crate::domain::insights::display_path;
@@ -131,6 +131,27 @@ pub struct SetupContext<'a> {
     pub external_changed: bool,
 }
 
+/// Load the config for a command that writes it. Unlike the read-only
+/// loader, an existing file that cannot be read or parsed is an error: setup
+/// must never replace it with defaults and lose the user's settings.
+fn load_config_for_setup(path: &Path) -> Result<TargetConfig> {
+    if !path.exists() {
+        return Ok(TargetConfig::default());
+    }
+    let content = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "could not read config at {}; fix or remove it before running setup",
+            path.display()
+        )
+    })?;
+    toml::from_str(&content).with_context(|| {
+        format!(
+            "invalid TOML in {}; fix or remove it before running setup",
+            path.display()
+        )
+    })
+}
+
 /// Run the given steps (all when empty) and save the config when it changed.
 pub fn run_setup(
     steps: &[SetupStep],
@@ -139,7 +160,7 @@ pub fn run_setup(
 ) -> Result<TargetConfig> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let mut ctx = SetupContext {
-        cfg: target_config::load_config(),
+        cfg: load_config_for_setup(&target_config::config_path())?,
         home,
         lang,
         prompter,
@@ -201,13 +222,14 @@ pub fn run_steps(ctx: &mut SetupContext<'_>, steps: &[SetupStep]) -> Result<()> 
     Ok(())
 }
 
-/// Like `confirm`, but for changes to other programs' files: without an
-/// interactive answer it only proceeds under `--yes`.
-fn confirm_external(p: &mut dyn Prompter, question: &str, lang: Language) -> bool {
+/// Like `confirm`, but for changes to other programs' files. `None` means
+/// there was no interactive answer and `--yes` was not given: callers must
+/// keep the current state instead of treating it as a negative answer.
+fn confirm_external(p: &mut dyn Prompter, question: &str, lang: Language) -> Option<bool> {
     let suffix = tr(lang, "[S/n]", "[Y/n]");
     match p.ask(&format!("{question} {suffix}")) {
-        Some(answer) => parse_yes_no(Some(&answer), true),
-        None => p.assume_yes(),
+        Some(answer) => Some(parse_yes_no(Some(&answer), true)),
+        None => p.assume_yes().then_some(true),
     }
 }
 
@@ -288,9 +310,9 @@ fn step_agents(ctx: &mut SetupContext<'_>) {
         };
         let want = confirm_external(ctx.prompter, question, lang);
         let plan = match (want, current.mcp) {
-            (true, _) => agents::plan_mcp_install(agent, &home, &exe),
-            (false, true) => agents::plan_mcp_remove(agent, &home),
-            (false, false) => Ok(Vec::new()),
+            (Some(true), _) => agents::plan_mcp_install(agent, &home, &exe),
+            (Some(false), true) => agents::plan_mcp_remove(agent, &home),
+            _ => Ok(Vec::new()),
         };
         match plan {
             Ok(changes) => {
@@ -316,14 +338,14 @@ fn step_agents(ctx: &mut SetupContext<'_>) {
         };
         let want = confirm_external(ctx.prompter, question, lang);
         let plan = match (want, current.hook) {
-            (true, _) => agents::plan_hook_install(agent, &home, &exe),
-            (false, true) => agents::plan_hook_remove(agent, &home),
-            (false, false) => Ok(Vec::new()),
+            (Some(true), _) => agents::plan_hook_install(agent, &home, &exe),
+            (Some(false), true) => agents::plan_hook_remove(agent, &home),
+            _ => Ok(Vec::new()),
         };
         match plan {
             Ok(changes) => {
                 let applied = apply_changes(ctx, &changes);
-                if applied && want && !current.hook && agent == agents::Agent::Codex {
+                if applied && want == Some(true) && !current.hook && agent == agents::Agent::Codex {
                     ctx.prompter.say(tr(
                         lang,
                         "      O Codex vai pedir para confiar no hook na próxima sessão.",
@@ -381,9 +403,9 @@ fn step_reminders(ctx: &mut SetupContext<'_>) {
         };
         let want = confirm_external(ctx.prompter, question, lang);
         let changes = match (want, installed) {
-            (true, _) => schedule::plan_install(&home, job, &exe),
-            (false, true) => schedule::plan_remove(&home, job),
-            (false, false) => Vec::new(),
+            (Some(true), _) => schedule::plan_install(&home, job, &exe),
+            (Some(false), true) => schedule::plan_remove(&home, job),
+            _ => Vec::new(),
         };
         apply_changes(ctx, &changes);
     }
@@ -635,6 +657,39 @@ mod tests {
         run_steps(&mut c, &[SetupStep::Agents]).unwrap();
         assert!(!c.external_changed);
         assert!(!home.path().join(".claude/settings.json").exists());
+    }
+
+    #[test]
+    fn agents_step_keeps_installed_integrations_without_an_answer() {
+        let home = fixture_home();
+        fs::create_dir(home.path().join(".claude")).unwrap();
+        let settings = home.path().join(".claude/settings.json");
+        fs::write(
+            &settings,
+            r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"/bin/acari check --hook"}]}]}}"#,
+        )
+        .unwrap();
+        let mcp = home.path().join(".claude.json");
+        fs::write(&mcp, r#"{"mcpServers":{"acari":{"command":"acari"}}}"#).unwrap();
+        let before_settings = fs::read_to_string(&settings).unwrap();
+        let before_mcp = fs::read_to_string(&mcp).unwrap();
+
+        let mut p = Scripted::new(&[]);
+        let mut c = ctx(home.path(), &mut p);
+        run_steps(&mut c, &[SetupStep::Agents]).unwrap();
+
+        assert!(!c.external_changed);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), before_settings);
+        assert_eq!(fs::read_to_string(&mcp).unwrap(), before_mcp);
+    }
+
+    #[test]
+    fn setup_refuses_to_replace_an_invalid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "not = [valid toml").unwrap();
+        assert!(load_config_for_setup(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not = [valid toml");
     }
 
     #[test]

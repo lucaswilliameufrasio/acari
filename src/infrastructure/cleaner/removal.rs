@@ -144,12 +144,26 @@ fn first_link(metadata: &fs::Metadata, seen: &mut std::collections::HashSet<(u64
     }
 }
 
+fn device_of(metadata: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(metadata.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 fn remove_directory_contents(
     path: &Path,
     remove_root: bool,
     progress: &mut dyn FnMut(u64),
     cancel: &Arc<AtomicBool>,
 ) -> RemovalOutcome {
+    let root_device = fs::symlink_metadata(path).ok().and_then(|m| device_of(&m));
     let mut stack = vec![(path.to_path_buf(), false)];
     let mut outcome = RemovalOutcome::complete(0, 0);
     // A file with several hard links inside the target is one file: count
@@ -210,6 +224,11 @@ fn remove_directory_contents(
                 outcome.removed_entries = outcome.removed_entries.saturating_add(1);
                 progress(0);
             } else if child_metadata.is_dir() {
+                // The scanner never counts files on another filesystem, so
+                // cleaning must not cross a mount point either.
+                if root_device.is_some() && device_of(&child_metadata) != root_device {
+                    continue;
+                }
                 stack.push((child, false));
             } else {
                 outcome.record_failure(&child, 0);

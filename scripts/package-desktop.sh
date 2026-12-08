@@ -145,7 +145,7 @@ appimagetool_path() {
     aarch64) sha=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 ;;
   esac
   fetch_pinned "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$(appimage_arch).AppImage" \
-    "$sha" "$work/appimagetool"
+    "$sha" "$work/appimagetool" || return 1
   chmod +x "$work/appimagetool"
   echo "$work/appimagetool"
 }
@@ -161,7 +161,7 @@ runtime_path() {
     aarch64) sha=9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900 ;;
   esac
   fetch_pinned "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$(appimage_arch)" \
-    "$sha" "$work/runtime"
+    "$sha" "$work/runtime" || return 1
   echo "$work/runtime"
 }
 
