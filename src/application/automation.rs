@@ -252,6 +252,14 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
             "refusing redirected or non-home target: {}",
             path.display()
         );
+        // A target under home can still live on another mounted volume. Give
+        // it its own measurement instead of attributing home's change to it.
+        let own_volume = options.apply && df::same_volume(&path, &home) == Some(false);
+        let own_before: Option<u64> = if own_volume {
+            df::volume_usage(&path).map(|(_, _, free)| free)
+        } else {
+            None
+        };
         let scan = scanner::scan_target(target, &tx, &config.scan.exclude_patterns, &pool, false);
         let mut failures = cleaner::FailureDetails::default();
         let mut freed = 0;
@@ -275,9 +283,21 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
                 freed = result.reclaimed_bytes;
                 let previous = after;
                 after = measure_settled()?;
-                let change = i128::from(after) - i128::from(previous);
-                volume_free_change_bytes = Some(change);
-                history::record_path_cleanup(path, freed, Some(change));
+                let change = if own_volume {
+                    let probe = if path.exists() {
+                        path.as_path()
+                    } else {
+                        path.parent().unwrap_or(&path)
+                    };
+                    df::settle_volume(probe, df::SETTLE_TIMEOUT);
+                    own_before
+                        .zip(df::volume_usage(probe).map(|(_, _, free)| free))
+                        .map(|(before, after)| i128::from(after) - i128::from(before))
+                } else {
+                    Some(i128::from(after) - i128::from(previous))
+                };
+                volume_free_change_bytes = change;
+                history::record_path_cleanup(path, freed, change);
                 if result.errors != 0 {
                     issue = Some(
                         result

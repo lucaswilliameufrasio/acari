@@ -187,6 +187,12 @@ impl VolumeTracker<fn(&std::path::Path) -> Option<u64>, fn(&std::path::Path) -> 
     }
 }
 
+/// Whether two paths live on the same filesystem (using the nearest existing
+/// ancestor for a path that is gone).
+pub fn same_volume(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
+    Some(volume_key(a)?.0 == volume_key(b)?.0)
+}
+
 impl<F, S> VolumeTracker<F, S>
 where
     F: FnMut(&std::path::Path) -> Option<u64>,
@@ -311,6 +317,17 @@ mod tracker_tests {
                 change_bytes: Some(60),
                 settled: Some(true),
             }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_volume_compares_the_filesystem_device() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(same_volume(temp.path(), temp.path()), Some(true));
+        assert_eq!(
+            same_volume(temp.path(), std::path::Path::new("/proc")),
+            Some(false)
         );
     }
 
