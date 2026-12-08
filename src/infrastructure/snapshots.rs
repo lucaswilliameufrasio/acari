@@ -46,7 +46,12 @@ pub fn status(path: &Path) -> SnapshotStatus {
 #[cfg(target_os = "macos")]
 pub fn time_machine_count(mount: &str) -> Option<u64> {
     use super::exec;
-    let output = exec::run_command_get_stdout(&["tmutil", "listlocalsnapshots", mount]).ok()?;
+    // disk_status serves the MCP reader; a hung tmutil must not freeze it.
+    let output = exec::run_command_get_stdout_timeout(
+        &["tmutil", "listlocalsnapshots", mount],
+        std::time::Duration::from_secs(5),
+    )
+    .ok()?;
     exec::parse_tmutil_list_output_checked(&output)
 }
 

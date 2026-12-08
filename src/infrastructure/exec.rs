@@ -19,6 +19,46 @@ pub fn run_command_get_stdout(cmd: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Like [`run_command_get_stdout`], but kills the child when it outlives
+/// `timeout`. A probe that hangs must not block the MCP reader.
+pub fn run_command_get_stdout_timeout(
+    cmd: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    if cmd.is_empty() {
+        return Err("empty command".into());
+    }
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(cmd[0])
+        .args(&cmd[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run {}: {e}", cmd[0]))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child
+                    .wait_with_output()
+                    .map_err(|e| format!("failed to run {}: {e}", cmd[0]))?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(format!("command failed: {stderr}"));
+                }
+                return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} timed out after {timeout:?}", cmd[0]));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) => return Err(format!("failed to run {}: {e}", cmd[0])),
+        }
+    }
+}
+
 /// Parse "Purgeable: N bytes" or "Purgeable: N.N GB/GiB" from `diskutil info /`.
 pub fn parse_purgeable_bytes(output: &str) -> Option<u64> {
     for line in output.lines() {
@@ -710,5 +750,26 @@ mod tests {
     fn run_command_empty_fails() {
         let result = run_command_get_stdout(&[]);
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_timeout_kills_a_hung_child() {
+        let started = std::time::Instant::now();
+        let result = run_command_get_stdout_timeout(
+            &["sh", "-c", "sleep 5"],
+            std::time::Duration::from_millis(50),
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the timeout must kill the child instead of waiting for it"
+        );
+        assert_eq!(
+            run_command_get_stdout_timeout(&["echo", "ok"], std::time::Duration::from_secs(5))
+                .unwrap()
+                .trim(),
+            "ok"
+        );
     }
 }
