@@ -290,6 +290,39 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_volume_change_is_reported_as_a_loss() {
+        let now = 1_800_000_000;
+        let entry = |at: u64, change: i64| {
+            format!(
+                r#"path-cleanup {{"path":"/repo/target","removed_logical_bytes":3000000000,"volume_free_change_bytes":{change},"at":{at},"repository":null}}"#
+            )
+        };
+        let history = vec![entry(now - 3_600, -2_000_000_000), entry(now - 7_200, 0)];
+        let mut findings = vec![Finding {
+            path: "/repo/target".into(),
+            bytes: 100,
+            files: 1,
+            category: Category::ProjectBuilds,
+            label: "build".into(),
+            risk: Risk::Safe,
+            action: Action::Review,
+            hint: String::new(),
+            idle_days: None,
+            details: vec![],
+        }];
+        explain_recurring(&mut findings, &history, &ExploreData::default(), &[], now);
+        let hint = &findings[0].hint;
+        assert!(
+            hint.contains(&format!(
+                "The volume lost {} in the 2 cleanup(s)",
+                format_bytes(2_000_000_000)
+            )),
+            "{hint}"
+        );
+        assert!(!hint.contains("regained 0 B"), "{hint}");
+    }
+
+    #[test]
     fn category_slugs_round_trip() {
         for slug in category_slugs() {
             let cat = parse_category(slug).expect("known slug");

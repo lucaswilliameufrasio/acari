@@ -305,9 +305,17 @@ pub(super) fn explain_recurring(
             (last - first).div_ceil(86400).max(1)
         );
         if t.measured > 0 {
-            let gain = format_bytes(u64::try_from(t.volume_gain.max(0)).unwrap_or(u64::MAX));
+            let (verb, amount) = if t.volume_gain < 0 {
+                (
+                    "lost",
+                    u64::try_from(t.volume_gain.unsigned_abs()).unwrap_or(u64::MAX),
+                )
+            } else {
+                ("regained", u64::try_from(t.volume_gain).unwrap_or(u64::MAX))
+            };
             f.hint.push_str(&format!(
-                " The volume regained {gain} in the {} cleanup(s) where it was measured.",
+                " The volume {verb} {} in the {} cleanup(s) where it was measured.",
+                format_bytes(amount),
                 t.measured
             ));
         }
