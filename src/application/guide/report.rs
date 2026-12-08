@@ -99,7 +99,10 @@ pub fn build_report_cancellable(
         &roots,
         ExploreOptions {
             big_file_min: opts.min_bytes,
-            keep_dir_min: (opts.min_bytes / 100).max(1_000_000),
+            // Keep directories that can still become findings: a build only
+            // needs to reach min_build_bytes (a tenth of min_bytes), so a
+            // fixed 1 MB floor would hide small --min-size scans.
+            keep_dir_min: (opts.min_bytes / 100).max(1),
             io_priority: if opts.background {
                 crate::config::target_config::IoPriority::Low
             } else {

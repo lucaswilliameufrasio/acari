@@ -299,6 +299,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_megabyte_build_is_reported_when_min_size_is_lower() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("app");
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(project.join("target/debug/small"), vec![1u8; 500_000]).unwrap();
+
+        let opts = GuideOptions {
+            paths: vec![root.clone()],
+            min_bytes: 1_000_000,
+            show_progress: false,
+            ..GuideOptions::default()
+        };
+        let report = build_report(&opts, &TargetConfig::default(), Language::English);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.category == Category::ProjectBuilds && f.path == project.join("target")),
+            "a 500 kB build must survive the --min-size 1 MB scan: {:#?}",
+            report.findings
+        );
+    }
+
+    #[test]
     fn report_explains_a_project_tree_end_to_end() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
