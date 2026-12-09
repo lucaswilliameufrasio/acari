@@ -25,6 +25,9 @@ pub(super) fn run_history(clear: bool, json: bool, lang: Language) {
                 "{}",
                 msg::history_clear_error(lang).replace("{err}", &e.to_string())
             );
+        } else if json {
+            // stdout must stay a single JSON document for automated readers.
+            eprintln!("{}", msg::history_cleared(lang));
         } else {
             println!("{}", msg::history_cleared(lang));
         }

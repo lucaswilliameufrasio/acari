@@ -52,9 +52,10 @@ pub fn start_background_clean_with_cancel(
                 elapsed_seconds: 0,
             });
             if mode == CleanMode::Execute && !target.is_command() {
-                // Measure from the parent: the target itself may be removed.
+                // Track the target itself so a target that is a mount point is
+                // measured on its own volume, not on the parent's.
                 let path = target.resolved_path();
-                volumes.track(path.parent().unwrap_or(&path));
+                volumes.track(&path);
             }
             let mut failures = if mode == CleanMode::DryRun {
                 infra_cleaner::removal_warnings(&target)

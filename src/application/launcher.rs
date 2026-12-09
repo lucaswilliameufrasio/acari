@@ -328,30 +328,31 @@ fn windows_plan(roots: &Roots, exe: &Path) -> Plan {
     }
 }
 
+#[cfg(test)]
 fn carries_marker(path: &Path) -> Option<bool> {
     std::fs::read(path)
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).contains(MARKER))
 }
 
-/// The launcher is installed when one of its marked files carries the marker.
-fn launcher_present(plan: &Plan) -> bool {
-    plan.files
-        .iter()
-        .any(|f| f.marked && carries_marker(&f.path) == Some(true))
+/// True when the bytes are one of the icons acari ships. A foreign file at an
+/// icon path must never be mistaken for acari's just because the launcher is
+/// installed.
+fn known_icon(bytes: &[u8]) -> bool {
+    [ICON_SVG, ICON_PNG_256, ICON_PNG_512, ICON_ICNS, ICON_ICO].contains(&bytes)
 }
 
 /// A file that exists and that acari cannot show it wrote. Marked files must
-/// carry the marker. Icons are acari's when their bytes are acari's or the
-/// launcher they belong to is installed.
-fn foreign(plan: &Plan, file: &LauncherFile) -> bool {
+/// carry the marker. Icons are acari's when their bytes are a known acari
+/// icon; a replaced icon is foreign even when the launcher is installed.
+fn foreign(file: &LauncherFile) -> bool {
     let Ok(existing) = std::fs::read(&file.path) else {
         return false;
     };
     if file.marked {
         return !String::from_utf8_lossy(&existing).contains(MARKER);
     }
-    existing != file.contents && !launcher_present(plan)
+    existing != file.contents && !known_icon(&existing)
 }
 
 /// The Windows shortcut is written by PowerShell, so its content is unknown:
@@ -363,7 +364,7 @@ fn shortcut_is_ours(plan: &Plan) -> bool {
 }
 
 pub fn install(plan: &Plan) -> Result<()> {
-    if let Some(file) = plan.files.iter().find(|f| foreign(plan, f)) {
+    if let Some(file) = plan.files.iter().find(|f| foreign(f)) {
         bail!(
             "{} exists and was not created by acari; move it away first",
             file.path.display()
@@ -400,7 +401,7 @@ pub fn install(plan: &Plan) -> Result<()> {
 }
 
 pub fn uninstall(plan: &Plan) -> Result<Vec<PathBuf>> {
-    if let Some(file) = plan.files.iter().find(|f| foreign(plan, f)) {
+    if let Some(file) = plan.files.iter().find(|f| foreign(f)) {
         bail!(
             "{} was not created by acari; nothing was removed",
             file.path.display()
@@ -409,15 +410,25 @@ pub fn uninstall(plan: &Plan) -> Result<Vec<PathBuf>> {
     let shortcut_ours = shortcut_is_ours(plan);
     let mut removed = Vec::new();
     for file in &plan.files {
-        if std::fs::remove_file(&file.path).is_ok() {
-            removed.push(file.path.clone());
+        match std::fs::remove_file(&file.path) {
+            Ok(()) => removed.push(file.path.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not remove {}", file.path.display()));
+            }
         }
     }
     if let Some(shortcut) = &plan.shortcut
         && shortcut_ours
-        && std::fs::remove_file(&shortcut.path).is_ok()
     {
-        removed.push(shortcut.path.clone());
+        match std::fs::remove_file(&shortcut.path) {
+            Ok(()) => removed.push(shortcut.path.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("could not remove {}", shortcut.path.display()));
+            }
+        }
     }
     for dir in &plan.owned_dirs {
         // Only empty folders go: anything else in the bundle stays.
@@ -637,6 +648,16 @@ mod tests {
         // An icon identical to acari's is acari's.
         std::fs::write(icon, &plan.files[2].contents).unwrap();
         install(&plan).unwrap();
+        // Replacing an installed icon makes it foreign again.
+        std::fs::write(icon, b"replaced after install").unwrap();
+        assert!(install(&plan).is_err());
+        assert!(uninstall(&plan).is_err());
+        assert_eq!(
+            std::fs::read(icon).unwrap(),
+            b"replaced after install",
+            "a replaced icon must never be overwritten or deleted"
+        );
+        std::fs::write(icon, &plan.files[2].contents).unwrap();
         uninstall(&plan).unwrap();
         assert!(!icon.exists());
     }
@@ -667,6 +688,31 @@ mod tests {
             carries_marker(&dir.path().join("Acari.app/Contents/Info.plist")),
             Some(false)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_reports_a_file_it_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let plan = plan(
+            Platform::Linux,
+            &roots,
+            &Launch::Installed("/usr/bin/acari".into()),
+        )
+        .unwrap();
+        install(&plan).unwrap();
+        let entry = &plan.files[0];
+        let parent = entry.path.parent().unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = uninstall(&plan);
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "a failed removal must not report success");
+        assert!(entry.path.exists());
     }
 
     #[test]

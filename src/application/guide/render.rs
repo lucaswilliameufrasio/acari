@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::domain::format_bytes;
 use crate::domain::insights::{Category, Finding, display_path, non_overlapping_total};
 use crate::i18n::Language;
+use crate::infrastructure::explore;
 
 use super::{GuideOptions, GuideReport, category_slug, tr};
 
@@ -53,7 +54,17 @@ pub fn render_text(report: &GuideReport, opts: &GuideOptions, lang: Language) ->
         tr(lang, "em", "in"),
         report.elapsed_secs
     );
-    let scanned: u64 = report.roots.iter().map(|r| r.bytes).sum();
+    let scanned: u64 = report
+        .roots
+        .iter()
+        .filter(|r| {
+            report
+                .volume
+                .as_ref()
+                .is_none_or(|v| explore::device_of(&r.path) == explore::device_of(&v.path))
+        })
+        .map(|r| r.bytes)
+        .sum();
     let compressed = report.volume.as_ref().is_some_and(|v| scanned > v.used);
     if compressed {
         let _ = writeln!(
@@ -61,8 +72,8 @@ pub fn render_text(report: &GuideReport, opts: &GuideOptions, lang: Language) ->
             "{}",
             tr(
                 lang,
-                "As raízes somam mais que o uso do volume. Verifique volumes distintos, blocos compartilhados e compressão.",
-                "Root totals exceed the reported volume usage. Check for multiple volumes, shared blocks and compression."
+                "As raízes neste volume somam mais que o uso do volume. Verifique blocos compartilhados e compressão.",
+                "Root totals on this volume exceed the reported volume usage. Check shared blocks and compression."
             ),
         );
     } else if let Some(outside) = report.outside_roots {

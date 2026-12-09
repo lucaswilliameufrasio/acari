@@ -19,6 +19,77 @@ pub fn run_command_get_stdout(cmd: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Like [`run_command_get_stdout`], but kills the child when it outlives
+/// `timeout`. A probe that hangs must not block the MCP reader.
+///
+/// Both pipes are drained on their own threads while the child runs: a child
+/// that writes more than a pipe buffer holds would otherwise block and be
+/// killed by the timeout even though the command was making progress.
+pub fn run_command_get_stdout_timeout(
+    cmd: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    if cmd.is_empty() {
+        return Err("empty command".into());
+    }
+    let mut child = std::process::Command::new(cmd[0])
+        .args(&cmd[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run {}: {e}", cmd[0]))?;
+    let started = std::time::Instant::now();
+    fn read_all(mut pipe: impl Read) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx_out = tx.clone();
+    let stdout = child.stdout.take().expect("stdout is piped");
+    std::thread::spawn(move || {
+        let _ = tx_out.send((true, read_all(stdout)));
+    });
+    let stderr = child.stderr.take().expect("stderr is piped");
+    std::thread::spawn(move || {
+        let _ = tx.send((false, read_all(stderr)));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} timed out after {timeout:?}", cmd[0]));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) => return Err(format!("failed to run {}: {e}", cmd[0])),
+        }
+    };
+    // The child has exited, so its ends of the pipes are closed. Keep the wait
+    // bounded in case a surviving grandchild still holds a copy of them.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for _ in 0..2 {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let Ok((is_stdout, buf)) = rx.recv_timeout(remaining) else {
+            return Err(format!("{} timed out after {timeout:?}", cmd[0]));
+        };
+        if is_stdout {
+            stdout = buf;
+        } else {
+            stderr = buf;
+        }
+    }
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        return Err(format!("command failed: {stderr}"));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
 /// Parse "Purgeable: N bytes" or "Purgeable: N.N GB/GiB" from `diskutil info /`.
 pub fn parse_purgeable_bytes(output: &str) -> Option<u64> {
     for line in output.lines() {
@@ -710,5 +781,40 @@ mod tests {
     fn run_command_empty_fails() {
         let result = run_command_get_stdout(&[]);
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_timeout_kills_a_hung_child() {
+        let started = std::time::Instant::now();
+        let result = run_command_get_stdout_timeout(
+            &["sh", "-c", "sleep 5"],
+            std::time::Duration::from_millis(50),
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the timeout must kill the child instead of waiting for it"
+        );
+        assert_eq!(
+            run_command_get_stdout_timeout(&["echo", "ok"], std::time::Duration::from_secs(5))
+                .unwrap()
+                .trim(),
+            "ok"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_timeout_drains_output_larger_than_a_pipe() {
+        // 1 MiB exceeds the usual 64 KiB pipe buffer: without a reader
+        // draining while the child runs, it blocks and the probe is reported
+        // as a timeout instead of returning the output.
+        let output = run_command_get_stdout_timeout(
+            &["sh", "-c", "yes ok | head -c 1048576"],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(output.len(), 1_048_576);
     }
 }

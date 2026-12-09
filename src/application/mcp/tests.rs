@@ -518,7 +518,11 @@ fn delete_build_dir_separates_allocated_logical_and_volume_change() {
         "deprecated alias of removed_logical_bytes"
     );
     assert_eq!(done["bytes"], done["allocated_bytes"]);
-    assert_eq!(volumes, vec![target.parent().unwrap().to_owned(); 2]);
+    assert_eq!(
+        volumes,
+        vec![target.clone(), target.parent().unwrap().to_owned()],
+        "measure the folder's own volume before removal, the parent after"
+    );
     assert_eq!(
         recorded,
         Some((target.clone(), logical, Some(250_000))),

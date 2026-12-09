@@ -69,6 +69,11 @@ All notable changes to this project will be documented in this file.
 ### Breaking Changes
 
 - [**breaking**] Add unprivileged disk cleanup and space checks
+- Acarí now runs as the owning user. The privileged helper was removed.
+  Handle operations marked `requires_admin` separately.
+- The bulk Docker image and volume prune targets and the global simulator
+  reset were removed. Update scripts to use `acari maintain` for targeted
+  cleanup; review its dry-run before applying changes. Volumes are never pruned.
 
 ### Bug Fixes
 

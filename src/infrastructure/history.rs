@@ -98,6 +98,24 @@ pub fn record_path_cleanup(
     }
 }
 
+/// Volume paths are written inside a comma-separated list, so commas (and the
+/// `]` that closes it) are percent-encoded. That encoding was introduced with
+/// `volume_free_changes_v2`; older lines stored the path literally and are read
+/// that way, so a `%2C` in them is part of the name, not an encoded comma.
+fn escape_volume(raw: &str) -> String {
+    raw.replace('%', "%25")
+        .replace(',', "%2C")
+        .replace(']', "%5D")
+        .replace(':', "%3A")
+}
+
+fn unescape_volume(raw: &str) -> String {
+    raw.replace("%3A", ":")
+        .replace("%5D", "]")
+        .replace("%2C", ",")
+        .replace("%25", "%")
+}
+
 /// `Clean completed` line. Sizes are logical sizes of removed files; each
 /// volume's measured free-space change is listed separately.
 pub fn clean_completed_line(
@@ -113,7 +131,10 @@ pub fn clean_completed_line(
             let change = v
                 .change_bytes
                 .map_or_else(|| "unmeasured".to_owned(), |c| c.to_string());
-            format!("{}:{change}", v.volume.display())
+            format!(
+                "{}:{change}",
+                escape_volume(&v.volume.display().to_string())
+            )
         })
         .collect();
     let source = if source.is_empty() {
@@ -122,7 +143,7 @@ pub fn clean_completed_line(
         format!(" ({source})")
     };
     format!(
-        "{} | Clean completed{source} | targets={targets} removed_logical_bytes={removed_logical_bytes} volume_free_changes=[{}] errors={errors}",
+        "{} | Clean completed{source} | targets={targets} removed_logical_bytes={removed_logical_bytes} volume_free_changes_v2=[{}] errors={errors}",
         format_local_time(),
         changes.join(",")
     )
@@ -163,6 +184,26 @@ pub enum HistoryEvent {
 pub struct VolumeChangeEntry {
     pub volume: PathBuf,
     pub change_bytes: Option<i128>,
+}
+
+/// Parse a `volume:change` list. `escaped` tells whether the volumes use the
+/// percent encoding of `volume_free_changes_v2`.
+fn parse_volume_changes(list: &str, escaped: bool) -> Vec<VolumeChangeEntry> {
+    list.split(',')
+        .filter(|item| !item.is_empty())
+        .filter_map(|item| {
+            let (volume, change) = item.rsplit_once(':')?;
+            let volume = if escaped {
+                unescape_volume(volume)
+            } else {
+                volume.to_owned()
+            };
+            Some(VolumeChangeEntry {
+                volume: PathBuf::from(volume),
+                change_bytes: change.parse().ok(),
+            })
+        })
+        .collect()
 }
 
 /// Parse one history line; unknown formats become [`HistoryEvent::Other`].
@@ -214,25 +255,28 @@ pub fn parse_entry(line: &str) -> HistoryEvent {
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
         .map(str::to_owned);
-    let (rest, volume_free_changes) = match rest.split_once(" volume_free_changes=[") {
-        Some((head, tail)) => {
-            let Some((list, after)) = tail.rsplit_once(']') else {
-                return other();
-            };
-            let changes = list
-                .split(',')
-                .filter(|item| !item.is_empty())
-                .filter_map(|item| {
-                    let (volume, change) = item.rsplit_once(':')?;
-                    Some(VolumeChangeEntry {
-                        volume: PathBuf::from(volume),
-                        change_bytes: change.parse().ok(),
-                    })
-                })
-                .collect();
-            (format!("{head}{after}"), changes)
-        }
-        None => (rest.to_owned(), Vec::new()),
+    // New lines escape the volume paths; legacy lines are read literally so a
+    // literal `%2C` in an old record is not silently decoded into a comma.
+    let split_changes = |marker: &str, escaped: bool| -> Option<(String, Vec<VolumeChangeEntry>)> {
+        let (head, tail) = rest.split_once(marker)?;
+        let (list, after) = tail.rsplit_once(']')?;
+        Some((
+            format!("{head}{after}"),
+            parse_volume_changes(list, escaped),
+        ))
+    };
+    let (rest, volume_free_changes) = if rest.contains(" volume_free_changes_v2=[") {
+        let Some((rest, changes)) = split_changes(" volume_free_changes_v2=[", true) else {
+            return other();
+        };
+        (rest, changes)
+    } else if rest.contains(" volume_free_changes=[") {
+        let Some((rest, changes)) = split_changes(" volume_free_changes=[", false) else {
+            return other();
+        };
+        (rest, changes)
+    } else {
+        (rest.to_owned(), Vec::new())
     };
     let field = |name: &str| {
         rest.split_whitespace()
@@ -415,6 +459,76 @@ mod tests {
         assert_eq!(source.as_deref(), Some("mcp"));
         assert_eq!(removed_logical_bytes, Some(42));
         assert_eq!(volume_free_changes[0].change_bytes, Some(10));
+    }
+
+    #[test]
+    fn a_volume_path_with_a_comma_round_trips() {
+        let volume = std::path::PathBuf::from("/mnt/data,backup");
+        let line = clean_completed_line(
+            "",
+            1,
+            10,
+            &[crate::domain::VolumeFreeChange {
+                volume: volume.clone(),
+                change_bytes: Some(-5),
+                settled: None,
+            }],
+            0,
+        );
+        let HistoryEvent::CleanCompleted {
+            volume_free_changes,
+            ..
+        } = parse_entry(&line)
+        else {
+            panic!("{line}");
+        };
+        assert_eq!(volume_free_changes.len(), 1, "{line}");
+        assert_eq!(volume_free_changes[0].volume, volume);
+        assert_eq!(volume_free_changes[0].change_bytes, Some(-5));
+    }
+
+    #[test]
+    fn a_volume_path_with_percent_escapes_round_trips() {
+        let volume = std::path::PathBuf::from("/mnt/100%,full]x");
+        let line = clean_completed_line(
+            "",
+            1,
+            10,
+            &[crate::domain::VolumeFreeChange {
+                volume: volume.clone(),
+                change_bytes: Some(-5),
+                settled: None,
+            }],
+            0,
+        );
+        assert!(line.contains("volume_free_changes_v2=["), "{line}");
+        let HistoryEvent::CleanCompleted {
+            volume_free_changes,
+            ..
+        } = parse_entry(&line)
+        else {
+            panic!("{line}");
+        };
+        assert_eq!(volume_free_changes[0].volume, volume);
+    }
+
+    #[test]
+    fn legacy_volume_paths_are_read_literally() {
+        // Before the versioned field, `%2C` was part of the path itself; a
+        // parser that decodes it would silently show a different volume.
+        let line = "2026-12-03 10:00:00 | Clean completed (mcp) | targets=1 removed_logical_bytes=10 volume_free_changes=[/mnt/data%2Cbackup:-5] errors=0";
+        let HistoryEvent::CleanCompleted {
+            volume_free_changes,
+            ..
+        } = parse_entry(line)
+        else {
+            panic!("{line}");
+        };
+        assert_eq!(
+            volume_free_changes[0].volume,
+            std::path::PathBuf::from("/mnt/data%2Cbackup")
+        );
+        assert_eq!(volume_free_changes[0].change_bytes, Some(-5));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::config::target_config::{self, TargetConfig};
 use crate::domain::insights::display_path;
@@ -131,6 +131,27 @@ pub struct SetupContext<'a> {
     pub external_changed: bool,
 }
 
+/// Load the config for a command that writes it. Unlike the read-only
+/// loader, an existing file that cannot be read or parsed is an error: setup
+/// must never replace it with defaults and lose the user's settings.
+fn load_config_for_setup(path: &Path) -> Result<TargetConfig> {
+    if !path.exists() {
+        return Ok(TargetConfig::default());
+    }
+    let content = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "could not read config at {}; fix or remove it before running setup",
+            path.display()
+        )
+    })?;
+    toml::from_str(&content).with_context(|| {
+        format!(
+            "invalid TOML in {}; fix or remove it before running setup",
+            path.display()
+        )
+    })
+}
+
 /// Run the given steps (all when empty) and save the config when it changed.
 pub fn run_setup(
     steps: &[SetupStep],
@@ -139,7 +160,7 @@ pub fn run_setup(
 ) -> Result<TargetConfig> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let mut ctx = SetupContext {
-        cfg: target_config::load_config(),
+        cfg: load_config_for_setup(&target_config::config_path())?,
         home,
         lang,
         prompter,
@@ -201,13 +222,14 @@ pub fn run_steps(ctx: &mut SetupContext<'_>, steps: &[SetupStep]) -> Result<()> 
     Ok(())
 }
 
-/// Like `confirm`, but for changes to other programs' files: without an
-/// interactive answer it only proceeds under `--yes`.
-fn confirm_external(p: &mut dyn Prompter, question: &str, lang: Language) -> bool {
+/// Like `confirm`, but for changes to other programs' files. `None` means
+/// there was no interactive answer and `--yes` was not given: callers must
+/// keep the current state instead of treating it as a negative answer.
+fn confirm_external(p: &mut dyn Prompter, question: &str, lang: Language) -> Option<bool> {
     let suffix = tr(lang, "[S/n]", "[Y/n]");
     match p.ask(&format!("{question} {suffix}")) {
-        Some(answer) => parse_yes_no(Some(&answer), true),
-        None => p.assume_yes(),
+        Some(answer) => Some(parse_yes_no(Some(&answer), true)),
+        None => p.assume_yes().then_some(true),
     }
 }
 
@@ -228,7 +250,6 @@ pub fn acari_executable() -> PathBuf {
 }
 
 fn apply_changes(ctx: &mut SetupContext<'_>, changes: &[agents::Change]) -> bool {
-    let mut ok = true;
     if !changes.is_empty() {
         ctx.external_changed = true;
     }
@@ -237,10 +258,12 @@ fn apply_changes(ctx: &mut SetupContext<'_>, changes: &[agents::Change]) -> bool
             .say(&format!("      {}", change.describe(&ctx.home)));
         if let Err(e) = change.apply() {
             ctx.prompter.say(&format!("      ! {e}"));
-            ok = false;
+            // Later steps may depend on this one (a timer must not be enabled
+            // after its unit failed to be written), so stop the plan here.
+            return false;
         }
     }
-    ok
+    true
 }
 
 fn step_agents(ctx: &mut SetupContext<'_>) {
@@ -288,9 +311,9 @@ fn step_agents(ctx: &mut SetupContext<'_>) {
         };
         let want = confirm_external(ctx.prompter, question, lang);
         let plan = match (want, current.mcp) {
-            (true, _) => agents::plan_mcp_install(agent, &home, &exe),
-            (false, true) => agents::plan_mcp_remove(agent, &home),
-            (false, false) => Ok(Vec::new()),
+            (Some(true), _) => agents::plan_mcp_install(agent, &home, &exe),
+            (Some(false), true) => agents::plan_mcp_remove(agent, &home),
+            _ => Ok(Vec::new()),
         };
         match plan {
             Ok(changes) => {
@@ -316,14 +339,14 @@ fn step_agents(ctx: &mut SetupContext<'_>) {
         };
         let want = confirm_external(ctx.prompter, question, lang);
         let plan = match (want, current.hook) {
-            (true, _) => agents::plan_hook_install(agent, &home, &exe),
-            (false, true) => agents::plan_hook_remove(agent, &home),
-            (false, false) => Ok(Vec::new()),
+            (Some(true), _) => agents::plan_hook_install(agent, &home, &exe),
+            (Some(false), true) => agents::plan_hook_remove(agent, &home),
+            _ => Ok(Vec::new()),
         };
         match plan {
             Ok(changes) => {
                 let applied = apply_changes(ctx, &changes);
-                if applied && want && !current.hook && agent == agents::Agent::Codex {
+                if applied && want == Some(true) && !current.hook && agent == agents::Agent::Codex {
                     ctx.prompter.say(tr(
                         lang,
                         "      O Codex vai pedir para confiar no hook na próxima sessão.",
@@ -333,6 +356,25 @@ fn step_agents(ctx: &mut SetupContext<'_>) {
             }
             Err(e) => ctx.prompter.say(&format!("      ! {e}")),
         }
+    }
+}
+
+/// What to do with a reminder after the wizard's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReminderAction {
+    Install,
+    Remove,
+    Keep,
+}
+
+/// A "no" to "installed but inactive: activate it?" means "leave it as it
+/// is". Only an active schedule is removed on a negative answer, so a user
+/// who declines reactivation keeps the files they configured.
+fn reminder_action(want: Option<bool>, installed: bool, active: bool) -> ReminderAction {
+    match want {
+        Some(true) => ReminderAction::Install,
+        Some(false) if installed && active => ReminderAction::Remove,
+        _ => ReminderAction::Keep,
     }
 }
 
@@ -359,31 +401,45 @@ fn step_reminders(ctx: &mut SetupContext<'_>) {
     let home = ctx.home.clone();
     for job in [Job::Check, Job::Report] {
         let installed = schedule::is_installed(&home, job);
-        let question = match (job, installed, lang) {
-            (Job::Check, false, Language::Portuguese) => {
+        // Files on disk do not prove the timer runs: ask the service manager.
+        let active = schedule::is_active(job).unwrap_or(installed);
+        let question = match (job, installed, active, lang) {
+            (Job::Check, false, _, Language::Portuguese) => {
                 "  Avisar com notificação quando o disco passar do limite (checa de hora em hora, sem varrer)?"
             }
-            (Job::Check, false, Language::English) => {
+            (Job::Check, false, _, Language::English) => {
                 "  Notify me when the disk crosses the threshold (hourly check, no scan)?"
             }
-            (Job::Check, true, Language::Portuguese) => {
+            (Job::Check, true, true, Language::Portuguese) => {
                 "  Notificação de disco cheio ativa. Manter?"
             }
-            (Job::Check, true, Language::English) => "  Low-disk notification active. Keep?",
-            (Job::Report, false, Language::Portuguese) => {
+            (Job::Check, true, true, Language::English) => "  Low-disk notification active. Keep?",
+            (Job::Check, true, false, Language::Portuguese) => {
+                "  Notificação de disco cheio instalada, mas inativa. Reativar?"
+            }
+            (Job::Check, true, false, Language::English) => {
+                "  Low-disk notification is installed but inactive. Activate it?"
+            }
+            (Job::Report, false, _, Language::Portuguese) => {
                 "  Atualizar o relatório toda semana em segundo plano (prioridade baixa)? Deixa `acari check`, hooks e MCP instantâneos."
             }
-            (Job::Report, false, Language::English) => {
+            (Job::Report, false, _, Language::English) => {
                 "  Refresh the report weekly in the background (low priority)? Keeps `acari check`, hooks and MCP instant."
             }
-            (Job::Report, true, Language::Portuguese) => "  Relatório semanal ativo. Manter?",
-            (Job::Report, true, Language::English) => "  Weekly report active. Keep?",
+            (Job::Report, true, true, Language::Portuguese) => "  Relatório semanal ativo. Manter?",
+            (Job::Report, true, true, Language::English) => "  Weekly report active. Keep?",
+            (Job::Report, true, false, Language::Portuguese) => {
+                "  Relatório semanal instalado, mas inativo. Reativar?"
+            }
+            (Job::Report, true, false, Language::English) => {
+                "  Weekly report is installed but inactive. Activate it?"
+            }
         };
         let want = confirm_external(ctx.prompter, question, lang);
-        let changes = match (want, installed) {
-            (true, _) => schedule::plan_install(&home, job, &exe),
-            (false, true) => schedule::plan_remove(&home, job),
-            (false, false) => Vec::new(),
+        let changes = match reminder_action(want, installed, active) {
+            ReminderAction::Install => schedule::plan_install(&home, job, &exe),
+            ReminderAction::Remove => schedule::plan_remove(&home, job),
+            ReminderAction::Keep => Vec::new(),
         };
         apply_changes(ctx, &changes);
     }
@@ -494,11 +550,14 @@ fn step_projects(ctx: &mut SetupContext<'_>) -> Result<()> {
     let suggestions: Vec<PathBuf> = target_config::suggested_project_roots(&ctx.home)
         .into_iter()
         .filter(|path| {
-            !ctx.cfg
-                .project_scan
-                .roots
-                .iter()
-                .any(|r| Path::new(r) == path.as_path())
+            // A root the user just removed must not come back as a suggestion.
+            !current.iter().any(|r| Path::new(r) == path.as_path())
+                && !ctx
+                    .cfg
+                    .project_scan
+                    .roots
+                    .iter()
+                    .any(|r| Path::new(r) == path.as_path())
         })
         .collect();
     for path in suggestions {
@@ -638,6 +697,58 @@ mod tests {
     }
 
     #[test]
+    fn agents_step_keeps_installed_integrations_without_an_answer() {
+        let home = fixture_home();
+        fs::create_dir(home.path().join(".claude")).unwrap();
+        let settings = home.path().join(".claude/settings.json");
+        fs::write(
+            &settings,
+            r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"/bin/acari check --hook"}]}]}}"#,
+        )
+        .unwrap();
+        let mcp = home.path().join(".claude.json");
+        fs::write(&mcp, r#"{"mcpServers":{"acari":{"command":"acari"}}}"#).unwrap();
+        let before_settings = fs::read_to_string(&settings).unwrap();
+        let before_mcp = fs::read_to_string(&mcp).unwrap();
+
+        let mut p = Scripted::new(&[]);
+        let mut c = ctx(home.path(), &mut p);
+        run_steps(&mut c, &[SetupStep::Agents]).unwrap();
+
+        assert!(!c.external_changed);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), before_settings);
+        assert_eq!(fs::read_to_string(&mcp).unwrap(), before_mcp);
+    }
+
+    #[test]
+    fn reminder_answers_distinguish_active_from_inactive_schedules() {
+        assert_eq!(
+            reminder_action(Some(false), true, false),
+            ReminderAction::Keep,
+            "declining reactivation must not delete an inactive schedule"
+        );
+        assert_eq!(
+            reminder_action(Some(false), true, true),
+            ReminderAction::Remove,
+            "declining to keep an active schedule removes it"
+        );
+        assert_eq!(reminder_action(None, true, false), ReminderAction::Keep);
+        assert_eq!(
+            reminder_action(Some(true), false, false),
+            ReminderAction::Install
+        );
+    }
+
+    #[test]
+    fn setup_refuses_to_replace_an_invalid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "not = [valid toml").unwrap();
+        assert!(load_config_for_setup(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not = [valid toml");
+    }
+
+    #[test]
     fn alerts_step_updates_thresholds_and_keeps_defaults_on_enter() {
         let home = fixture_home();
         let mut p = Scripted::new(&[Some("10%"), Some(""), Some("0")]);
@@ -647,6 +758,29 @@ mod tests {
         assert_eq!(c.cfg.alerts.min_free_percent, 10.0);
         assert_eq!(c.cfg.alerts.min_free_gb, 50);
         assert_eq!(c.cfg.alerts.fast_fill_gb, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_changes_stops_after_a_failed_step() {
+        let home = fixture_home();
+        let mut p = Scripted::new(&[]);
+        let mut c = ctx(home.path(), &mut p);
+        let second = home.path().join("second.txt");
+        let changes = vec![
+            agents::Change::Run {
+                program: "false".into(),
+                args: Vec::new(),
+                allow_failure: false,
+            },
+            agents::Change::WriteFile {
+                path: second.clone(),
+                content: "must not be written".into(),
+                summary: "second step".into(),
+            },
+        ];
+        assert!(!apply_changes(&mut c, &changes));
+        assert!(!second.exists(), "a step after the failure must not run");
     }
 
     #[test]
@@ -660,5 +794,22 @@ mod tests {
         run_steps(&mut c, &[SetupStep::Projects]).unwrap();
         assert!(c.cfg.project_scan.roots.is_empty());
         assert!(c.changed);
+    }
+
+    #[test]
+    fn a_removed_root_is_not_offered_again_as_a_suggestion() {
+        let home = fixture_home();
+        let mut p = Scripted::new(&[Some("n"), Some(""), Some("")]);
+        let mut c = ctx(home.path(), &mut p);
+        c.cfg
+            .add_project_root(&home.path().join("projects").display().to_string())
+            .unwrap();
+        run_steps(&mut c, &[SetupStep::Projects]).unwrap();
+        let roots = &c.cfg.project_scan.roots;
+        assert!(
+            !roots.iter().any(|r| r.ends_with("projects")),
+            "the root the user removed came back: {roots:?}"
+        );
+        assert!(roots.iter().any(|r| r.ends_with("code")), "{roots:?}");
     }
 }

@@ -32,8 +32,9 @@ pub fn run_guide(opts: &GuideOptions, json: bool, lang: Language) -> anyhow::Res
     if let Some(goal) = opts.free_goal {
         plan_recovery(&report, goal, &mut requested_steps);
     }
-    if opts.paths.is_empty() {
-        // Only full default-scope reports are reused by check, hooks and MCP.
+    if opts.paths.is_empty() && opts.min_bytes == GuideOptions::default().min_bytes {
+        // Only full default-scope scans are reused by check, hooks and MCP:
+        // saving a filtered report would present it as the whole picture.
         if let Err(e) = save_report(&report) {
             eprintln!("warning: could not save the report: {e}");
         }

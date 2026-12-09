@@ -122,25 +122,113 @@ fn remove_entry_contents_with_progress(
 }
 
 /// True unless another hard link to the same file was already counted.
-fn first_link(metadata: &fs::Metadata, seen: &mut std::collections::HashSet<(u64, u64)>) -> bool {
+fn first_link(metadata: &fs::Metadata, seen: &std::collections::HashSet<(u64, u64)>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Removing a link lowers the count of the rest, so a file seen with
-        // several links stays remembered even when its last link shows one.
-        let key = (metadata.dev(), metadata.ino());
-        if seen.contains(&key) {
-            return false;
-        }
-        if metadata.nlink() > 1 {
-            seen.insert(key);
-        }
-        true
+        !seen.contains(&(metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
     {
         let _ = (metadata, seen);
         true
+    }
+}
+
+/// Remember a file with several links only after its removal succeeded: a
+/// link that could not be removed must let the next link count the size.
+fn remember_link(metadata: &fs::Metadata, seen: &mut std::collections::HashSet<(u64, u64)>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            seen.insert((metadata.dev(), metadata.ino()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, seen);
+    }
+}
+
+fn device_of(metadata: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(metadata.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+/// Read the entries of `dir`, handing each path to `visit`. Stops as soon as
+/// the cleanup is cancelled and reports it, so a wide directory is not fully
+/// queued for a sweep that cannot finish.
+#[cfg(any(target_os = "macos", test))]
+fn read_children_into(
+    dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut visit: impl FnMut(PathBuf),
+) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        if let Ok(entry) = entry {
+            visit(entry.path());
+        }
+    }
+    true
+}
+
+/// Clear immutable flags below `path` without leaving the target's filesystem.
+///
+/// `chflags -R` would follow removal into a mount point that cleanup
+/// deliberately skipped, so flags are cleared entry by entry instead and a
+/// mount point below the target is left untouched, content included. A
+/// cancelled cleanup drops out between entries so it stops sweeping the target.
+#[cfg(any(target_os = "macos", test))]
+fn clear_flags_within(
+    path: &Path,
+    device: impl Fn(&Path, &fs::Metadata) -> Option<u64>,
+    cancel: &Arc<AtomicBool>,
+    clear: &mut dyn FnMut(&Path),
+) {
+    let root_device = fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| device(path, &m));
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        // A symlink is removed as a link; following it here would clear flags
+        // on a file outside the target.
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let is_directory = metadata.is_dir();
+        if !is_directory && !metadata.is_file() {
+            continue;
+        }
+        if current != path && root_device.is_some() && device(&current, &metadata) != root_device {
+            continue;
+        }
+        clear(&current);
+        if is_directory && !read_children_into(&current, cancel, |child| stack.push(child)) {
+            // Cancelled while listing a wide directory: stop instead of
+            // queueing every remaining entry for a sweep that cannot finish.
+            return;
+        }
     }
 }
 
@@ -150,6 +238,21 @@ fn remove_directory_contents(
     progress: &mut dyn FnMut(u64),
     cancel: &Arc<AtomicBool>,
 ) -> RemovalOutcome {
+    remove_directory_contents_with(path, remove_root, progress, cancel, |_, metadata| {
+        device_of(metadata)
+    })
+}
+
+fn remove_directory_contents_with(
+    path: &Path,
+    remove_root: bool,
+    progress: &mut dyn FnMut(u64),
+    cancel: &Arc<AtomicBool>,
+    device: impl Fn(&Path, &fs::Metadata) -> Option<u64>,
+) -> RemovalOutcome {
+    let root_device = fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| device(path, &m));
     let mut stack = vec![(path.to_path_buf(), false)];
     let mut outcome = RemovalOutcome::complete(0, 0);
     // A file with several hard links inside the target is one file: count
@@ -196,20 +299,30 @@ fn remove_directory_contents(
                 }
             };
             if child_metadata.file_type().is_symlink() || child_metadata.is_file() {
-                let size =
-                    if child_metadata.is_file() && first_link(&child_metadata, &mut linked_files) {
-                        child_metadata.len()
-                    } else {
-                        0
-                    };
+                let size = if child_metadata.is_file() && first_link(&child_metadata, &linked_files)
+                {
+                    child_metadata.len()
+                } else {
+                    0
+                };
                 if remove_with_retry(&child, path, |p| fs::remove_file(p)).is_err() {
                     outcome.record_failure(&child, size);
                     continue;
+                }
+                if child_metadata.is_file() {
+                    remember_link(&child_metadata, &mut linked_files);
                 }
                 outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(size);
                 outcome.removed_entries = outcome.removed_entries.saturating_add(1);
                 progress(0);
             } else if child_metadata.is_dir() {
+                // The scanner never counts files on another filesystem, so
+                // cleaning must not cross a mount point either. Skipping it
+                // leaves content behind, so the target is not fully cleaned.
+                if root_device.is_some() && device(&child, &child_metadata) != root_device {
+                    outcome.record_failure(&child, 0);
+                    continue;
+                }
                 stack.push((child, false));
             } else {
                 outcome.record_failure(&child, 0);
@@ -252,11 +365,17 @@ fn force_remove_contents_with_progress(
         return first;
     }
     {
-        let _ = std::process::Command::new("chflags")
-            .arg("-R")
-            .arg("nouchg")
-            .arg(path)
-            .output();
+        clear_flags_within(
+            path,
+            |_: &Path, metadata: &fs::Metadata| device_of(metadata),
+            cancel,
+            &mut |entry| {
+                let _ = std::process::Command::new("chflags")
+                    .arg("nouchg")
+                    .arg(entry)
+                    .output();
+            },
+        );
         let mut retry = remove_entry_contents_with_progress(path, progress, cancel);
         retry.reclaimed_bytes = retry.reclaimed_bytes.saturating_add(first.reclaimed_bytes);
         retry.removed_entries = retry.removed_entries.saturating_add(first.removed_entries);

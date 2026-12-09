@@ -91,7 +91,7 @@ fn measure_at(cfg: &TargetConfig, requested: Option<&std::path::Path>) -> Option
     let status = state::with_file_lock(&path_samples, || {
         let mut samples: Vec<Sample> = state::try_read_json_at(&path_samples)?.unwrap_or_default();
         let status = alerts::evaluate(total, used, free, &samples, now, &cfg.alerts);
-        alerts::push_sample(&mut samples, Sample { at: now, free });
+        alerts::push_sample(&mut samples, Sample { at: now, free }, now);
         state::write_json_at(&path_samples, &samples)?;
         Ok(status)
     })

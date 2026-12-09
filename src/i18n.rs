@@ -230,6 +230,14 @@ pub mod msg {
         )
     }
 
+    pub fn tui_finished_status_dry_run(lang: Language) -> &'static str {
+        s(
+            "Simulação concluída: {done} alvos, {reclaimed} estimados (tamanho lógico), {errors} erros.",
+            "Dry run finished: {done} targets, {reclaimed} estimated (logical size), {errors} errors.",
+            lang,
+        )
+    }
+
     /// Label of a per-target size: what was removed, or what a dry run estimates.
     pub fn target_size_label(lang: Language, dry_run: bool) -> &'static str {
         match (dry_run, lang) {

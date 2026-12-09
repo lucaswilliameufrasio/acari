@@ -42,12 +42,24 @@ impl Server {
     fn scan(&self, targets: Vec<CleanTarget>, cfg: &TargetConfig) -> Result<Vec<Scanned>, String> {
         let excludes = cfg.scan.exclude_patterns.clone();
         let priority = cfg.scan.io_priority;
+        let mut seen = std::collections::HashSet::new();
+        for target in &targets {
+            if !seen.insert(target.name.to_string()) {
+                return Err(format!(
+                    "duplicate target name {:?}: rename one of them before scanning",
+                    target.name
+                ));
+            }
+        }
         let lookup: HashMap<String, CleanTarget> = targets
             .iter()
             .map(|t| (t.name.to_string(), t.clone()))
             .collect();
         self.block_on(async move {
-            let (_tx, mut rx, handle) = start_scan(targets, excludes, priority, false);
+            let (tx, mut rx, handle) = start_scan(targets, excludes, priority, false);
+            // Keep only the worker's sender: if the scan task panics before
+            // ScanFinished, the channel must close instead of blocking recv.
+            drop(tx);
             let mut out = Vec::new();
             while let Some(event) = rx.recv().await {
                 match event {
@@ -104,6 +116,16 @@ impl Server {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cfg = target_config::load_config();
+        // The scan applies these filters, but removal deletes the whole
+        // target. Refuse execution so an excluded file is never deleted
+        // without appearing in the preview (the same rule `acari ensure`
+        // applies to filtered scans).
+        if !dry_run && !cfg.scan.exclude_patterns.is_empty() {
+            return Err(
+                "clean_targets cannot remove a target while scan.exclude_patterns is set: excluded files would be deleted without being measured. Clear the exclusions or clean a target without excluded entries."
+                    .into(),
+            );
+        }
         let targets = prepare_targets(&names, &[], &cfg.custom_targets);
         let mut refused = Vec::new();
         let mut allowed = Vec::new();

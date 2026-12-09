@@ -152,7 +152,10 @@ mod unix {
             ],
             3,
         );
-        run(&["clean", "--targets", "NPM Cache"], 0);
+        let dry = run(&["clean", "--targets", "NPM Cache"], 0);
+        assert!(dry["targets"][0]["removed_logical_bytes"].is_null());
+        assert_eq!(dry["targets"][0]["freed"], 0);
+        assert_eq!(dry["targets"][0]["estimated_bytes"], 5);
         assert!(file.exists());
         let v = run(
             &[

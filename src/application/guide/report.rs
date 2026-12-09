@@ -56,7 +56,9 @@ fn known_targets(cfg: &TargetConfig) -> Vec<KnownTarget> {
                 name: t.name.to_string(),
                 path,
                 description: t.description.to_string(),
-                dangerous: t.is_dangerous(),
+                // A user-defined path is not a cache acari knows how to
+                // regenerate, so it must never be offered as a safe cleanup.
+                dangerous: t.is_dangerous() || t.is_custom(),
             })
         })
         .collect()
@@ -97,7 +99,10 @@ pub fn build_report_cancellable(
         &roots,
         ExploreOptions {
             big_file_min: opts.min_bytes,
-            keep_dir_min: (opts.min_bytes / 100).max(1_000_000),
+            // Keep directories that can still become findings: a build only
+            // needs to reach min_build_bytes (a tenth of min_bytes), so a
+            // fixed 1 MB floor would hide small --min-size scans.
+            keep_dir_min: (opts.min_bytes / 100).max(1),
             io_priority: if opts.background {
                 crate::config::target_config::IoPriority::Low
             } else {
@@ -300,9 +305,17 @@ pub(super) fn explain_recurring(
             (last - first).div_ceil(86400).max(1)
         );
         if t.measured > 0 {
-            let gain = format_bytes(u64::try_from(t.volume_gain.max(0)).unwrap_or(u64::MAX));
+            let (verb, amount) = if t.volume_gain < 0 {
+                (
+                    "lost",
+                    u64::try_from(t.volume_gain.unsigned_abs()).unwrap_or(u64::MAX),
+                )
+            } else {
+                ("regained", u64::try_from(t.volume_gain).unwrap_or(u64::MAX))
+            };
             f.hint.push_str(&format!(
-                " The volume regained {gain} in the {} cleanup(s) where it was measured.",
+                " The volume {verb} {} in the {} cleanup(s) where it was measured.",
+                format_bytes(amount),
                 t.measured
             ));
         }
@@ -470,6 +483,12 @@ fn next_steps(
     lang: Language,
 ) -> Vec<NextStep> {
     let mut steps = Vec::new();
+    let covered_by_config = |path: &Path| {
+        cfg.project_scan
+            .roots
+            .iter()
+            .any(|root| path.starts_with(crate::domain::expand_tilde(root)))
+    };
 
     // 1. Stale project builds: the cheapest big win.
     let stale: Vec<&Finding> = findings
@@ -495,16 +514,17 @@ fn next_steps(
                 format_bytes(bytes)
             ),
         };
-        let command = if cfg.project_scan.roots.is_empty() {
-            Some("acari setup".to_string())
-        } else {
+        let command = if stale.iter().all(|f| covered_by_config(&f.path)) {
             Some("acari project".to_string())
+        } else {
+            // `acari project` only scans configured roots; point the user to
+            // add the folders that actually hold the builds first.
+            Some("acari setup".to_string())
         };
         steps.push(NextStep { title, command });
-    } else if cfg.project_scan.roots.is_empty()
-        && findings
-            .iter()
-            .any(|f| f.category == Category::ProjectBuilds)
+    } else if findings
+        .iter()
+        .any(|f| f.category == Category::ProjectBuilds && !covered_by_config(&f.path))
     {
         steps.push(NextStep {
             title: tr(
@@ -611,4 +631,33 @@ fn display_or_label(f: &Finding, home: &Path) -> String {
 
 fn quote_arg(raw: &str) -> String {
     insights::shell_quote(Path::new(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::target_config::CustomTargetEntry;
+
+    #[test]
+    fn custom_targets_are_never_presented_as_safe_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let cfg = TargetConfig {
+            custom_targets: vec![CustomTargetEntry {
+                name: "My data".into(),
+                path: path.display().to_string(),
+                description: "user data".into(),
+            }],
+            ..TargetConfig::default()
+        };
+        let targets = known_targets(&cfg);
+        let custom = targets
+            .iter()
+            .find(|t| t.name == "My data")
+            .expect("custom target is reported");
+        assert!(
+            custom.dangerous,
+            "a custom target is not a regenerable cache"
+        );
+    }
 }

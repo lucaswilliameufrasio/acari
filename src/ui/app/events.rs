@@ -125,7 +125,11 @@ pub(super) fn handle_event(
             volume_free_changes,
         } => {
             *phase = Phase::Finished;
-            let tmpl = msg::tui_finished_status(lang);
+            let tmpl = if is_dry_run {
+                msg::tui_finished_status_dry_run(lang)
+            } else {
+                msg::tui_finished_status(lang)
+            };
             let measured = if rows.iter().any(|(_, s)| s.cleaned && s.unmeasured) {
                 match lang {
                     Language::Portuguese => "não medido".into(),

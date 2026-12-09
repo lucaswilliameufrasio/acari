@@ -595,7 +595,12 @@ pub fn build_findings(
         .collect();
     let in_media: Vec<PathBuf> = findings
         .iter()
-        .filter(|f| matches!(f.category, Category::Downloads | Category::Media))
+        .filter(|f| {
+            matches!(
+                f.category,
+                Category::Downloads | Category::Media | Category::Trash
+            )
+        })
         .map(|f| f.path.clone())
         .collect();
     for file in &data.big_files {
@@ -954,6 +959,37 @@ mod tests {
         let projects = find(&findings, "projects");
         assert_eq!(projects.bytes, 20 * GB);
         assert_eq!(projects.category, Category::Other);
+    }
+
+    #[test]
+    fn a_large_file_inside_the_trash_is_not_listed_twice() {
+        let home = PathBuf::from("/home/u");
+        let trash = home.join(".local/share/Trash");
+        let mut dirs = HashMap::new();
+        dirs.insert(home.clone(), stat(10 * GB, NOW));
+        dirs.insert(home.join(".local"), stat(9 * GB, NOW));
+        dirs.insert(home.join(".local/share"), stat(9 * GB, NOW));
+        dirs.insert(trash.clone(), stat(8 * GB, NOW));
+        let data = ExploreData {
+            roots: vec![home.clone()],
+            dirs,
+            big_files: vec![BigFile {
+                path: trash.join("files/big.iso"),
+                bytes: 8 * GB,
+                modified: NOW - DAY,
+            }],
+            ..ExploreData::default()
+        };
+        let known = KnownDirs {
+            home: home.clone(),
+            ..KnownDirs::default()
+        };
+        let findings = build_findings(&data, &known, &[], &opts(), Language::English);
+        assert!(findings.iter().any(|f| f.path == trash));
+        assert!(
+            !findings.iter().any(|f| f.path.ends_with("big.iso")),
+            "the trash finding already owns those bytes: {findings:#?}"
+        );
     }
 
     #[test]

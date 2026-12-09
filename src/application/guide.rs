@@ -290,12 +290,151 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_volume_change_is_reported_as_a_loss() {
+        let now = 1_800_000_000;
+        let entry = |at: u64, change: i64| {
+            format!(
+                r#"path-cleanup {{"path":"/repo/target","removed_logical_bytes":3000000000,"volume_free_change_bytes":{change},"at":{at},"repository":null}}"#
+            )
+        };
+        let history = vec![entry(now - 3_600, -2_000_000_000), entry(now - 7_200, 0)];
+        let mut findings = vec![Finding {
+            path: "/repo/target".into(),
+            bytes: 100,
+            files: 1,
+            category: Category::ProjectBuilds,
+            label: "build".into(),
+            risk: Risk::Safe,
+            action: Action::Review,
+            hint: String::new(),
+            idle_days: None,
+            details: vec![],
+        }];
+        explain_recurring(&mut findings, &history, &ExploreData::default(), &[], now);
+        let hint = &findings[0].hint;
+        assert!(
+            hint.contains(&format!(
+                "The volume lost {} in the 2 cleanup(s)",
+                format_bytes(2_000_000_000)
+            )),
+            "{hint}"
+        );
+        assert!(!hint.contains("regained 0 B"), "{hint}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_totals_from_another_volume_do_not_claim_compression() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let report = GuideReport {
+            requires_admin: Vec::new(),
+            schema_version: 1,
+            min_bytes: Some(1),
+            generated_at: 0,
+            volume: Some(Volume {
+                path: root.clone(),
+                total: 100,
+                used: 10,
+                free: 90,
+            }),
+            roots: vec![
+                RootUsage {
+                    path: root,
+                    bytes: 5,
+                },
+                RootUsage {
+                    path: PathBuf::from("/proc"),
+                    bytes: 1_000,
+                },
+            ],
+            outside_roots: None,
+            categories: Vec::new(),
+            findings: Vec::new(),
+            totals: Totals {
+                explained: 0,
+                safe: 0,
+                app: 0,
+                review: 0,
+            },
+            next_steps: Vec::new(),
+            scan_errors: 0,
+            unmeasured_paths: Default::default(),
+            denied_paths: Default::default(),
+            elapsed_secs: 0.0,
+        };
+        let text = render_text(&report, &GuideOptions::default(), Language::English);
+        assert!(
+            !text.contains("Root totals"),
+            "another volume's roots must not be summed in: {text}"
+        );
+    }
+
+    #[test]
     fn category_slugs_round_trip() {
         for slug in category_slugs() {
             let cat = parse_category(slug).expect("known slug");
             assert_eq!(category_slug(cat), slug);
         }
         assert_eq!(parse_category("nope"), None);
+    }
+
+    #[test]
+    fn a_sub_megabyte_build_is_reported_when_min_size_is_lower() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("app");
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(project.join("target/debug/small"), vec![1u8; 500_000]).unwrap();
+
+        let opts = GuideOptions {
+            paths: vec![root.clone()],
+            min_bytes: 1_000_000,
+            show_progress: false,
+            ..GuideOptions::default()
+        };
+        let report = build_report(&opts, &TargetConfig::default(), Language::English);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.category == Category::ProjectBuilds && f.path == project.join("target")),
+            "a 500 kB build must survive the --min-size 1 MB scan: {:#?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn a_build_outside_the_configured_roots_points_to_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("app");
+        fs::create_dir_all(project.join("target/debug")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(project.join("target/debug/big"), vec![1u8; 3_000_000]).unwrap();
+
+        let mut cfg = TargetConfig::default();
+        cfg.project_scan.roots = vec![root.join("elsewhere").display().to_string()];
+
+        let opts = GuideOptions {
+            paths: vec![root.clone()],
+            min_bytes: 1_000_000,
+            stale_days: 0,
+            show_progress: false,
+            ..GuideOptions::default()
+        };
+        let report = build_report(&opts, &cfg, Language::English);
+        let step = report
+            .next_steps
+            .iter()
+            .find(|s| s.title.starts_with("Delete"))
+            .expect("stale build step");
+        assert_eq!(
+            step.command.as_deref(),
+            Some("acari setup"),
+            "acari project would not reach a build outside the roots"
+        );
     }
 
     #[test]

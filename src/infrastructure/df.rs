@@ -118,13 +118,18 @@ pub fn cow_filesystem(dir: &std::fs::File) -> Option<&'static str> {
 /// anyway; it never discards anything. It runs only on filesystems that
 /// release space at commit (Btrfs, ZFS, bcachefs): `syncfs` flushes every
 /// pending write of the filesystem and can be slow on a busy disk.
-/// Returns `Some(false)` when the commit outlives `timeout` (it then
-/// finishes in the background) and `None` where it does not apply.
+/// Returns `Some(true)` when pending writes were committed, `Some(false)`
+/// when the commit timed out or failed (the space reading can be
+/// understated), and `None` where it does not apply (another platform or a
+/// filesystem that frees space immediately).
 pub fn settle_volume(path: &std::path::Path, timeout: std::time::Duration) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let dir = std::fs::File::open(path).ok()?;
+        let dir = match std::fs::File::open(path) {
+            Ok(dir) => dir,
+            Err(_) => return Some(false),
+        };
         cow_filesystem(&dir)?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -134,8 +139,7 @@ pub fn settle_volume(path: &std::path::Path, timeout: std::time::Duration) -> Op
         });
         match rx.recv_timeout(timeout) {
             Ok(true) => Some(true),
-            Ok(false) => None,
-            Err(_) => Some(false),
+            Ok(false) | Err(_) => Some(false),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -185,6 +189,12 @@ impl VolumeTracker<fn(&std::path::Path) -> Option<u64>, fn(&std::path::Path) -> 
             |path| settle_volume(path, SETTLE_TIMEOUT),
         )
     }
+}
+
+/// Whether two paths live on the same filesystem (using the nearest existing
+/// ancestor for a path that is gone).
+pub fn same_volume(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
+    Some(volume_key(a)?.0 == volume_key(b)?.0)
 }
 
 impl<F, S> VolumeTracker<F, S>
@@ -314,6 +324,17 @@ mod tracker_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_volume_compares_the_filesystem_device() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(same_volume(temp.path(), temp.path()), Some(true));
+        assert_eq!(
+            same_volume(temp.path(), std::path::Path::new("/proc")),
+            Some(false)
+        );
+    }
+
     #[test]
     fn failed_reading_is_unmeasured_not_zero() {
         let temp = tempfile::tempdir().unwrap();
@@ -351,7 +372,8 @@ mod settle_tests {
                 &dir.path().join("missing"),
                 std::time::Duration::from_secs(1)
             ),
-            None
+            Some(false),
+            "an unopenable path is a failed settle, not a non-applicable one"
         );
     }
 }

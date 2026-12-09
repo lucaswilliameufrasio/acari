@@ -194,15 +194,16 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
     // After a removal, commit pending writes first: on Btrfs the space shows
     // up only at the next commit, and an understated reading would make the
     // goal look unmet and clean more targets than needed.
-    let measure_settled = || {
-        df::settle_volume(&home, df::SETTLE_TIMEOUT);
-        measure()
+    let measure_settled = || -> Result<(u64, Option<bool>)> {
+        let settled = df::settle_volume(&home, df::SETTLE_TIMEOUT);
+        Ok((measure()?, settled))
     };
     let before = measure()?;
     let mut after = before;
     let mut results: Vec<Value> = Vec::new();
     let mut error = None;
     let mut code = 0;
+    let mut unsettled = false;
     let mut held = None;
     if options.apply && goal.is_none_or(|min| before < min) {
         match guards(options) {
@@ -217,7 +218,7 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     drop(rx);
     for target in targets {
-        if code == 3 || goal.is_some_and(|min| after >= min) {
+        if code == 3 || unsettled || goal.is_some_and(|min| after >= min) {
             break;
         }
         let target = match target {
@@ -231,7 +232,9 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
                     Some(String::from_utf8_lossy(&out.stderr))
                 };
                 let previous = after;
-                after = measure_settled()?;
+                let (next, settled) = measure_settled()?;
+                after = next;
+                unsettled = settled == Some(false) && goal.is_some();
                 results.push(json!({"target":name, "details":String::from_utf8_lossy(&out.stdout), "freed":null,
                     "removed_logical_bytes":null,"volume_free_change_bytes":i128::from(after)-i128::from(previous),"error":error}));
                 continue;
@@ -240,7 +243,8 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
         let path = target.resolved_path();
         if !path.try_exists()? {
             results.push(json!({
-                "target": target.name, "estimated_bytes": 0, "freed": 0, "removed_logical_bytes": 0,
+                "target": target.name, "estimated_bytes": 0, "freed": 0,
+                "removed_logical_bytes": options.apply.then_some(0),
                 "volume_free_change_bytes": null, "error": null,
                 "failed_paths": [], "failed_bytes": 0, "failed_paths_total": 0, "failed_paths_truncated": false,
             }));
@@ -251,6 +255,14 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
             "refusing redirected or non-home target: {}",
             path.display()
         );
+        // A target under home can still live on another mounted volume. Give
+        // it its own measurement instead of attributing home's change to it.
+        let own_volume = options.apply && df::same_volume(&path, &home) == Some(false);
+        let own_before: Option<u64> = if own_volume {
+            df::volume_usage(&path).map(|(_, _, free)| free)
+        } else {
+            None
+        };
         let scan = scanner::scan_target(target, &tx, &config.scan.exclude_patterns, &pool, false);
         let mut failures = cleaner::FailureDetails::default();
         let mut freed = 0;
@@ -273,10 +285,24 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
                 );
                 freed = result.reclaimed_bytes;
                 let previous = after;
-                after = measure_settled()?;
-                let change = i128::from(after) - i128::from(previous);
-                volume_free_change_bytes = Some(change);
-                history::record_path_cleanup(path, freed, Some(change));
+                let (next, settled) = measure_settled()?;
+                after = next;
+                unsettled = settled == Some(false) && goal.is_some();
+                let change = if own_volume {
+                    let probe = if path.exists() {
+                        path.as_path()
+                    } else {
+                        path.parent().unwrap_or(&path)
+                    };
+                    df::settle_volume(probe, df::SETTLE_TIMEOUT);
+                    own_before
+                        .zip(df::volume_usage(probe).map(|(_, _, free)| free))
+                        .map(|(before, after)| i128::from(after) - i128::from(before))
+                } else {
+                    Some(i128::from(after) - i128::from(previous))
+                };
+                volume_free_change_bytes = change;
+                history::record_path_cleanup(path, freed, change);
                 if result.errors != 0 {
                     issue = Some(
                         result
@@ -292,13 +318,20 @@ fn run_checked(options: &AutomationArgs, goal: Option<u64>) -> Result<i32> {
         results.push(json!({
             // `freed` is a deprecated alias of removed_logical_bytes.
             "target": target.name, "estimated_bytes": scan.bytes, "freed": freed,
-            "removed_logical_bytes": freed, "volume_free_change_bytes": volume_free_change_bytes, "error": issue,
+            "removed_logical_bytes": options.apply.then_some(freed),
+            "volume_free_change_bytes": volume_free_change_bytes, "error": issue,
             "failed_paths": failures.failed_paths(), "failed_bytes": failures.failed_bytes,
             "failed_paths_total": failures.failed_paths_total(),
             "failed_paths_truncated": failures.failed_paths_truncated(),
         }));
     }
     drop(held);
+    if unsettled {
+        code = 1;
+        error.get_or_insert_with(|| {
+            "volume measurement did not settle; stopped before confirming the goal".into()
+        });
+    }
     let missing = goal.unwrap_or(0).saturating_sub(after);
     if code == 0 && missing > 0 {
         code = 2;

@@ -65,7 +65,17 @@ impl Agent {
         match self {
             Agent::ClaudeCode => home.join(".claude.json"),
             Agent::Codex => home.join(".codex/config.toml"),
-            Agent::OpenCode => home.join(".config/opencode/opencode.json"),
+            Agent::OpenCode => {
+                // OpenCode also accepts opencode.jsonc. Edit the file that
+                // actually exists instead of writing a second config file.
+                let dir = home.join(".config/opencode");
+                let jsonc = dir.join("opencode.jsonc");
+                if jsonc.is_file() {
+                    jsonc
+                } else {
+                    dir.join("opencode.json")
+                }
+            }
         }
     }
 }
@@ -136,17 +146,17 @@ fn has_hook(hooks: Option<&Value>) -> bool {
         .is_some_and(|groups| groups.iter().any(group_is_acari))
 }
 
+fn hook_is_acari(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.contains("acari") && c.contains(HOOK_MARKER))
+}
+
 fn group_is_acari(group: &Value) -> bool {
     group
         .get("hooks")
         .and_then(Value::as_array)
-        .is_some_and(|hooks| {
-            hooks.iter().any(|h| {
-                h.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c.contains("acari") && c.contains(HOOK_MARKER))
-            })
-        })
+        .is_some_and(|hooks| hooks.iter().any(hook_is_acari))
 }
 
 pub use super::changes::Change;
@@ -311,7 +321,20 @@ pub fn set_hook(root: &mut Map<String, Value>, command: Option<&str>) {
         *session = Value::Array(Vec::new());
     }
     let groups = session.as_array_mut().expect("array");
-    groups.retain(|g| !group_is_acari(g));
+    // Remove only acari's own commands; a group shared with other hooks must
+    // survive. Drop the group only when acari was its only command.
+    let mut kept = Vec::with_capacity(groups.len());
+    for mut group in groups.drain(..) {
+        if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            let before = hooks.len();
+            hooks.retain(|hook| !hook_is_acari(hook));
+            if hooks.len() != before && hooks.is_empty() {
+                continue;
+            }
+        }
+        kept.push(group);
+    }
+    *groups = kept;
     if let Some(command) = command {
         groups.push(json!({
             "matcher": "",
@@ -385,6 +408,37 @@ mod tests {
     }
 
     #[test]
+    fn keeps_other_commands_in_a_shared_hook_group() {
+        let mut root: Map<String, Value> = serde_json::from_str(
+            r#"{"hooks":{"SessionStart":[{"matcher":"","hooks":[
+                {"type":"command","command":"other-tool hook"},
+                {"type":"command","command":"/bin/acari check --hook"}
+            ]}]}}"#,
+        )
+        .unwrap();
+        set_hook(&mut root, Some("/new/acari check --hook"));
+        let groups = root["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "one group per command owner");
+        let commands: Vec<&str> = groups[0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            ["other-tool hook"],
+            "the other command is preserved"
+        );
+        assert_eq!(groups[1]["hooks"][0]["command"], "/new/acari check --hook");
+
+        set_hook(&mut root, None);
+        let groups = root["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "group survives while another hook exists");
+        assert_eq!(groups[0]["hooks"][0]["command"], "other-tool hook");
+    }
+
+    #[test]
     fn removing_the_last_hook_drops_the_event() {
         let mut root = Map::new();
         set_hook(&mut root, Some("acari check --hook"));
@@ -422,6 +476,23 @@ mod tests {
             change.apply().unwrap();
         }
         assert!(!status(Agent::ClaudeCode, home).hook);
+    }
+
+    #[test]
+    fn an_existing_jsonc_config_is_the_one_edited_or_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".config/opencode/opencode.jsonc");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{\n  // keep my comments\n  \"model\": \"x\"\n}").unwrap();
+        assert!(plan_mcp_install(Agent::OpenCode, home.path(), Path::new("/a")).is_err());
+        assert!(
+            !home.path().join(".config/opencode/opencode.json").exists(),
+            "a second config file must not be created next to the JSONC one"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\n  // keep my comments\n  \"model\": \"x\"\n}"
+        );
     }
 
     #[test]
