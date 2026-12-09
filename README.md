@@ -111,7 +111,7 @@ that can silently consume gigabytes:
 | Platform | Release binary | Status |
 |---|---|---|
 | macOS (Apple silicon) | `aarch64-apple-darwin` | Supported |
-| macOS (Intel) | `x86_64-apple-darwin` | Supported from 1.2.0 |
+| macOS (Intel) | `x86_64-apple-darwin` | Supported from 1.2.1 |
 | Linux x86_64 / arm64 (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | Supported |
 | Windows x86_64 | `x86_64-pc-windows-msvc` | Experimental |
 
