@@ -9,6 +9,15 @@ The current implementation does not require custom environment variables for cor
 | `ACARI_DATA_HOME` | Directory containing `history.log`, `report.json` and `disk-samples.json`. | Platform data directory plus `acari` |
 | `ACARI_COMMAND_TIMEOUT_SECS` | Timeout for cleanup commands in seconds. | 1800 |
 
+## Test-only hooks
+
+These variables exist only for the test suite. acari never sets them and they
+must not be used in normal operation:
+
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `ACARI_TEST_PAUSE_SCAN` | Holds a scan until it is cancelled (30 s safety deadline), so the cancellation test is deterministic. | unset |
+
 ## Runtime Flags (Preferred Configuration Surface)
 
 Use CLI flags instead of environment variables for behavior control:

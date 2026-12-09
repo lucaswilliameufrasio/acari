@@ -32,6 +32,9 @@ mod unix {
             .env("HOME", temp.path())
             .env("ACARI_DATA_HOME", temp.path())
             .env("TMPDIR", temp.path())
+            // Test-only hook: the scan waits for the cancellation below, so
+            // the test never races a scan that finishes before the cancel.
+            .env("ACARI_TEST_PAUSE_SCAN", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

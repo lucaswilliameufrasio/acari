@@ -23,6 +23,11 @@ const MARKER: &str = "acari-launcher";
 /// Release packages carry a different marker, so `desktop install` and
 /// `uninstall` never touch an app bundle that came from a package.
 const PACKAGE_MARKER: &str = "acari-package";
+/// Sidecar written next to the Windows shortcut after acari creates it. The
+/// `.lnk` body is produced by PowerShell, so its bytes cannot authenticate
+/// ownership; this manifest records what acari wrote.
+const SHORTCUT_MANIFEST_MARKER: &str = "acari-shortcut-manifest";
+const SHORTCUT_MANIFEST_SUFFIX: &str = ".acari";
 
 fn marker(launch: &Launch) -> &'static str {
     match launch {
@@ -355,12 +360,90 @@ fn foreign(file: &LauncherFile) -> bool {
     existing != file.contents && !known_icon(&existing)
 }
 
-/// The Windows shortcut is written by PowerShell, so its content is unknown:
-/// it counts as acari's only next to acari's own icon.
-fn shortcut_is_ours(plan: &Plan) -> bool {
-    plan.files
-        .iter()
-        .any(|f| std::fs::read(&f.path).ok().as_deref() == Some(f.contents.as_slice()))
+/// The Windows shortcut is written by PowerShell, so its content is unknown.
+/// Ownership comes from the sidecar manifest acari writes after creating it:
+/// a shortcut without a matching manifest predates the manifest (or belongs to
+/// another app) and is never overwritten or removed.
+fn shortcut_manifest_path(shortcut: &Shortcut) -> PathBuf {
+    let mut path = shortcut.path.clone().into_os_string();
+    path.push(SHORTCUT_MANIFEST_SUFFIX);
+    PathBuf::from(path)
+}
+
+/// FNV-1a: a stable integrity marker, not a cryptographic signature. It only
+/// has to tell whether the shortcut acari wrote still has the same bytes.
+fn shortcut_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn shortcut_manifest(shortcut: &Shortcut) -> Result<String> {
+    let bytes = std::fs::read(&shortcut.path)
+        .with_context(|| format!("could not read {}", shortcut.path.display()))?;
+    Ok(format!(
+        "{SHORTCUT_MANIFEST_MARKER}\nfnv1a64={:016x}\nbytes={}\n",
+        shortcut_hash(&bytes),
+        bytes.len()
+    ))
+}
+
+/// The hash and length recorded in a sidecar acari wrote. A file without the
+/// marker, or missing either field, is not acari's manifest.
+fn parse_shortcut_manifest(manifest: &str) -> Option<(u64, u64)> {
+    let mut lines = manifest.lines();
+    if lines.next() != Some(SHORTCUT_MANIFEST_MARKER) {
+        return None;
+    }
+    let mut hash = None;
+    let mut length = None;
+    for line in lines {
+        if let Some(value) = line.strip_prefix("fnv1a64=") {
+            hash = u64::from_str_radix(value, 16).ok();
+        }
+        if let Some(value) = line.strip_prefix("bytes=") {
+            length = value.parse::<u64>().ok();
+        }
+    }
+    Some((hash?, length?))
+}
+
+/// A sidecar is acari's when its own bytes say so, even if the shortcut it
+/// described is gone. It proves nothing about the shortcut, but it keeps a
+/// foreign file at the manifest path from being overwritten.
+fn manifest_is_ours(shortcut: &Shortcut) -> bool {
+    std::fs::read_to_string(shortcut_manifest_path(shortcut))
+        .ok()
+        .and_then(|manifest| parse_shortcut_manifest(&manifest))
+        .is_some()
+}
+
+/// Only a sidecar acari wrote, matching the shortcut on disk, proves ownership.
+fn shortcut_is_ours(shortcut: &Shortcut) -> bool {
+    let Ok(bytes) = std::fs::read(&shortcut.path) else {
+        return false;
+    };
+    let Some((hash, length)) = std::fs::read_to_string(shortcut_manifest_path(shortcut))
+        .ok()
+        .and_then(|manifest| parse_shortcut_manifest(&manifest))
+    else {
+        return false;
+    };
+    hash == shortcut_hash(&bytes) && length == bytes.len() as u64
+}
+
+fn write_shortcut_manifest(shortcut: &Shortcut) -> Result<()> {
+    let manifest = shortcut_manifest(shortcut)?;
+    let path = shortcut_manifest_path(shortcut);
+    let dir = path.parent().context("shortcut manifest has no parent")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut tmp, manifest.as_bytes())?;
+    tmp.persist(&path)
+        .with_context(|| format!("could not write {}", path.display()))?;
+    Ok(())
 }
 
 pub fn install(plan: &Plan) -> Result<()> {
@@ -370,14 +453,20 @@ pub fn install(plan: &Plan) -> Result<()> {
             file.path.display()
         );
     }
-    if let Some(shortcut) = &plan.shortcut
-        && shortcut.path.exists()
-        && !shortcut_is_ours(plan)
-    {
-        bail!(
-            "{} exists and was not created by acari; move it away first",
-            shortcut.path.display()
-        );
+    if let Some(shortcut) = &plan.shortcut {
+        if shortcut.path.exists() && !shortcut_is_ours(shortcut) {
+            bail!(
+                "{} exists and was not created by acari (or predates its ownership manifest); move it away first",
+                shortcut.path.display()
+            );
+        }
+        let manifest = shortcut_manifest_path(shortcut);
+        if manifest.exists() && !manifest_is_ours(shortcut) {
+            bail!(
+                "{} exists and was not created by acari; move it away first",
+                manifest.display()
+            );
+        }
     }
     for file in &plan.files {
         let dir = file.path.parent().context("launcher path has no parent")?;
@@ -395,7 +484,45 @@ pub fn install(plan: &Plan) -> Result<()> {
             .with_context(|| format!("could not write {}", file.path.display()))?;
     }
     if let Some(shortcut) = &plan.shortcut {
-        create_shortcut(shortcut)?;
+        publish_shortcut(shortcut, create_shortcut)?;
+    }
+    Ok(())
+}
+
+/// Create the shortcut and then its ownership manifest. The manifest is what
+/// proves acari wrote the shortcut, so a shortcut published without it would
+/// be treated as foreign on every later run. If the manifest cannot be
+/// written, put back the previous installation (or remove the shortcut just
+/// created) and report the failure.
+fn publish_shortcut(
+    shortcut: &Shortcut,
+    create: impl FnOnce(&Shortcut) -> Result<()>,
+) -> Result<()> {
+    let manifest = shortcut_manifest_path(shortcut);
+    let previous = if shortcut_is_ours(shortcut) {
+        let bytes = std::fs::read(&shortcut.path).ok();
+        let manifest_bytes = std::fs::read(&manifest).ok();
+        bytes.map(|bytes| (bytes, manifest_bytes))
+    } else {
+        None
+    };
+    create(shortcut)?;
+    if let Err(error) = write_shortcut_manifest(shortcut) {
+        match previous {
+            Some((bytes, manifest_bytes)) => {
+                let _ = std::fs::write(&shortcut.path, bytes);
+                if let Some(bytes) = manifest_bytes {
+                    let _ = std::fs::write(&manifest, bytes);
+                } else {
+                    let _ = std::fs::remove_file(&manifest);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&shortcut.path);
+                let _ = std::fs::remove_file(&manifest);
+            }
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -407,7 +534,7 @@ pub fn uninstall(plan: &Plan) -> Result<Vec<PathBuf>> {
             file.path.display()
         );
     }
-    let shortcut_ours = shortcut_is_ours(plan);
+    let shortcut_ours = plan.shortcut.as_ref().is_some_and(shortcut_is_ours);
     let mut removed = Vec::new();
     for file in &plan.files {
         match std::fs::remove_file(&file.path) {
@@ -427,6 +554,14 @@ pub fn uninstall(plan: &Plan) -> Result<Vec<PathBuf>> {
             Err(e) => {
                 return Err(e)
                     .with_context(|| format!("could not remove {}", shortcut.path.display()));
+            }
+        }
+        let manifest = shortcut_manifest_path(shortcut);
+        match std::fs::remove_file(&manifest) {
+            Ok(()) => removed.push(manifest),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not remove {}", manifest.display()));
             }
         }
     }
@@ -559,6 +694,139 @@ mod tests {
         let shortcut = plan.shortcut.unwrap();
         assert!(shortcut.path.to_string_lossy().ends_with("Acarí.lnk"));
         assert_eq!(shortcut.icon, plan.files[0].path);
+    }
+
+    fn windows_shortcut_plan(dir: &Path) -> Plan {
+        plan(
+            Platform::Windows,
+            &roots(dir),
+            &Launch::Installed(r"C:\Users\u\.local\bin\acari.exe".into()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn shortcut_without_a_manifest_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = windows_shortcut_plan(dir.path());
+        let shortcut = plan.shortcut.as_ref().unwrap();
+        std::fs::create_dir_all(shortcut.path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(plan.files[0].path.parent().unwrap()).unwrap();
+        std::fs::write(&shortcut.path, b"shortcut from an older acari").unwrap();
+        // acari's own icon used to be enough to claim the shortcut; it is not.
+        std::fs::write(&plan.files[0].path, &plan.files[0].contents).unwrap();
+
+        assert!(!shortcut_is_ours(shortcut));
+        let error = install(&plan).unwrap_err().to_string();
+        assert!(error.contains("ownership manifest"), "{error}");
+        assert_eq!(
+            std::fs::read(&shortcut.path).unwrap(),
+            b"shortcut from an older acari",
+            "an older shortcut must never be overwritten"
+        );
+    }
+
+    #[test]
+    fn a_matching_manifest_proves_acari_wrote_the_shortcut() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = windows_shortcut_plan(dir.path());
+        let shortcut = plan.shortcut.as_ref().unwrap();
+        std::fs::create_dir_all(shortcut.path.parent().unwrap()).unwrap();
+        std::fs::write(&shortcut.path, b"acari shortcut").unwrap();
+        write_shortcut_manifest(shortcut).unwrap();
+
+        assert!(shortcut_is_ours(shortcut));
+        // A shortcut replaced after install is no longer acari's.
+        std::fs::write(&shortcut.path, b"replaced after install").unwrap();
+        assert!(!shortcut_is_ours(shortcut));
+    }
+
+    #[test]
+    fn a_foreign_manifest_blocks_install_even_without_a_shortcut() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = windows_shortcut_plan(dir.path());
+        let shortcut = plan.shortcut.as_ref().unwrap();
+        let manifest = shortcut_manifest_path(shortcut);
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, b"someone else's notes").unwrap();
+
+        let error = install(&plan).unwrap_err().to_string();
+        assert!(error.contains("was not created by acari"), "{error}");
+        assert!(
+            !shortcut.path.exists(),
+            "a refused install must create nothing"
+        );
+        assert_eq!(
+            std::fs::read(&manifest).unwrap(),
+            b"someone else's notes",
+            "a manifest acari cannot claim must never be overwritten"
+        );
+    }
+
+    #[test]
+    fn a_failed_manifest_write_removes_the_new_shortcut() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = windows_shortcut_plan(dir.path());
+        let shortcut = plan.shortcut.as_ref().unwrap();
+        let manifest = shortcut_manifest_path(shortcut);
+        std::fs::create_dir_all(shortcut.path.parent().unwrap()).unwrap();
+        // A directory where the manifest belongs makes the write fail.
+        std::fs::create_dir_all(&manifest).unwrap();
+
+        let error = publish_shortcut(shortcut, |shortcut| {
+            std::fs::write(&shortcut.path, b"new shortcut")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("could not write"), "{error}");
+        assert!(
+            !shortcut.path.exists(),
+            "a shortcut without its manifest must not be left behind"
+        );
+
+        // A retry finds neither a shortcut nor a manifest to call foreign.
+        std::fs::remove_dir(&manifest).unwrap();
+        publish_shortcut(shortcut, |shortcut| {
+            std::fs::write(&shortcut.path, b"new shortcut")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(shortcut_is_ours(shortcut));
+    }
+
+    #[test]
+    fn uninstall_keeps_a_shortcut_it_cannot_prove_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = windows_shortcut_plan(dir.path());
+        let shortcut = plan.shortcut.as_ref().unwrap();
+        std::fs::create_dir_all(shortcut.path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(plan.files[0].path.parent().unwrap()).unwrap();
+        std::fs::write(&shortcut.path, b"shortcut from an older acari").unwrap();
+        std::fs::write(&plan.files[0].path, &plan.files[0].contents).unwrap();
+
+        uninstall(&plan).unwrap();
+        assert!(
+            shortcut.path.exists(),
+            "uninstall must not remove a shortcut it cannot prove it wrote"
+        );
+        assert!(!shortcut_manifest_path(shortcut).exists());
+    }
+
+    #[test]
+    fn uninstall_removes_acari_shortcut_with_its_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = windows_shortcut_plan(dir.path());
+        let shortcut = plan.shortcut.as_ref().unwrap();
+        std::fs::create_dir_all(shortcut.path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(plan.files[0].path.parent().unwrap()).unwrap();
+        std::fs::write(&shortcut.path, b"acari shortcut").unwrap();
+        std::fs::write(&plan.files[0].path, &plan.files[0].contents).unwrap();
+        write_shortcut_manifest(shortcut).unwrap();
+
+        let removed = uninstall(&plan).unwrap();
+        assert!(!shortcut.path.exists());
+        assert!(!shortcut_manifest_path(shortcut).exists());
+        assert!(removed.contains(&shortcut.path));
     }
 
     #[cfg(unix)]
