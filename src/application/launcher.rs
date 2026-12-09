@@ -484,8 +484,45 @@ pub fn install(plan: &Plan) -> Result<()> {
             .with_context(|| format!("could not write {}", file.path.display()))?;
     }
     if let Some(shortcut) = &plan.shortcut {
-        create_shortcut(shortcut)?;
-        write_shortcut_manifest(shortcut)?;
+        publish_shortcut(shortcut, create_shortcut)?;
+    }
+    Ok(())
+}
+
+/// Create the shortcut and then its ownership manifest. The manifest is what
+/// proves acari wrote the shortcut, so a shortcut published without it would
+/// be treated as foreign on every later run. If the manifest cannot be
+/// written, put back the previous installation (or remove the shortcut just
+/// created) and report the failure.
+fn publish_shortcut(
+    shortcut: &Shortcut,
+    create: impl FnOnce(&Shortcut) -> Result<()>,
+) -> Result<()> {
+    let manifest = shortcut_manifest_path(shortcut);
+    let previous = if shortcut_is_ours(shortcut) {
+        let bytes = std::fs::read(&shortcut.path).ok();
+        let manifest_bytes = std::fs::read(&manifest).ok();
+        bytes.map(|bytes| (bytes, manifest_bytes))
+    } else {
+        None
+    };
+    create(shortcut)?;
+    if let Err(error) = write_shortcut_manifest(shortcut) {
+        match previous {
+            Some((bytes, manifest_bytes)) => {
+                let _ = std::fs::write(&shortcut.path, bytes);
+                if let Some(bytes) = manifest_bytes {
+                    let _ = std::fs::write(&manifest, bytes);
+                } else {
+                    let _ = std::fs::remove_file(&manifest);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&shortcut.path);
+                let _ = std::fs::remove_file(&manifest);
+            }
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -724,6 +761,37 @@ mod tests {
             b"someone else's notes",
             "a manifest acari cannot claim must never be overwritten"
         );
+    }
+
+    #[test]
+    fn a_failed_manifest_write_removes_the_new_shortcut() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = windows_shortcut_plan(dir.path());
+        let shortcut = plan.shortcut.as_ref().unwrap();
+        let manifest = shortcut_manifest_path(shortcut);
+        std::fs::create_dir_all(shortcut.path.parent().unwrap()).unwrap();
+        // A directory where the manifest belongs makes the write fail.
+        std::fs::create_dir_all(&manifest).unwrap();
+
+        let error = publish_shortcut(shortcut, |shortcut| {
+            std::fs::write(&shortcut.path, b"new shortcut")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("could not write"), "{error}");
+        assert!(
+            !shortcut.path.exists(),
+            "a shortcut without its manifest must not be left behind"
+        );
+
+        // A retry finds neither a shortcut nor a manifest to call foreign.
+        std::fs::remove_dir(&manifest).unwrap();
+        publish_shortcut(shortcut, |shortcut| {
+            std::fs::write(&shortcut.path, b"new shortcut")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(shortcut_is_ours(shortcut));
     }
 
     #[test]
