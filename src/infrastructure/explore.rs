@@ -408,6 +408,18 @@ fn explore_with_pool(
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(ExploreProgress),
 ) -> ExploreData {
+    // Test-only: hold the walk until the caller cancels, so a cancellation
+    // test does not race a scan that finishes first. acari never sets this.
+    // The deadline keeps an accidental setting from hanging the process.
+    if std::env::var_os("ACARI_TEST_PAUSE_SCAN").is_some() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return ExploreData::default();
+    }
     let mut data = ExploreData::default();
     let mut own: HashMap<PathBuf, Own> = HashMap::new();
     let mut seen_inodes = HashSet::new();
