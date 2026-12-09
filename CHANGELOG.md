@@ -2,7 +2,67 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2026-12-09
+
+### Bug Fixes
+
+- Harden setup, cleanup and desktop packaging
+- Address cururu review of the hardening patch
+- Keep chflags off skipped mount points
+- Stop flag cleanup between entries on cancel
+- Rotate the explore pool when resolutions are abandoned
+- Make explore pool and flag cleanup cancellation-safe
+- Keep stdout valid JSON with --json --clear
+- Report uninstall removal failures
+- Verify icon ownership by known content
+- Do not re-offer a removed project root
+- Stop a plan at the first failed step
+- Protect only the macOS CloudStorage mount
+- Classify a build directory passed as a scan root
+- Do not list trash files as large files
+- Keep directories that can still be findings
+- Preserve the sign of the net volume change
+- Compare root totals within one volume
+- Route build cleanup to setup when roots do not cover them
+- Never cache a filtered default report
+- Unblock scan when the worker dies early
+- Reject duplicate target names before scanning
+- Measure the target's own volume
+- Measure a build folder's own volume
+- Report removed bytes as null in dry runs
+- Measure each target on its own volume
+- Stop when the volume measurement does not settle
+- Recover sample history after a clock correction
+- Detect fast fill from the window peak
+- Bound the sample history
+- Escape volume paths in clean events
+- Distinguish an installed timer from an active one
+- Respect an existing opencode JSONC config
+- Distinguish a failed sync from a platform miss
+- Bound the Time Machine probe
+- Count a hard link after its removal succeeds
+- Label a dry run as an estimate
+- Keep an inactive reminder when reactivation is declined
+- Keep each minute's free-space peak when coalescing samples
+- Drain stdout and stderr while waiting for the child
+- Read legacy volume paths literally
+- Require an ownership manifest before touching a shortcut
+- Pause scans so cancellation tests are deterministic
+- Refuse a shortcut manifest acari cannot claim
+- Recover the shortcut when its manifest fails to write
+- Use an HKCU key path for the Start Menu shortcut
+
+### Documentation
+
+- Restore 1.0.0 migration notes
+
+### Styling
+
+- Satisfy clippy in the new checks
+
 ## [1.2.0] - 2026-12-07
+
+Not published: the Windows MSI build failed, and every change below ships in 1.2.1.
 
 ### Bug Fixes
 
