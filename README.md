@@ -1,9 +1,31 @@
 # 🐟 Acarí (Acari Cleaner)
 
-> A blazing-fast, fearless disk cleaner for macOS and Linux, built in Rust.
-> Windows builds are published as experimental (see [Platform support](#platform-support)).
+**Acarí shows what is filling your disk and helps you clean it safely.** It runs on macOS and Linux,
+as a desktop app, a terminal interface or plain commands. Windows builds are experimental (see
+[Platform support](#platform-support)).
 
-Standard disk analyzers often choke on macOS System Integrity Protection (SIP) errors or fail to estimate reclaimable Docker and APFS data. Acarí is built differently. It dives deep into user-owned cache directories, utilizing parallel traversal to find and purge dead cache and build artifacts while delegating runtime-owned cleanup to supported system commands.
+| See what takes up space | Preview before removing |
+|:---:|:---:|
+| <img src="docs/images/disk-analysis.png" width="430" alt="Disk analysis screen: a treemap with a 32 MB build-cache folder and a 16 MB archive.bin file"> | <img src="docs/images/dry-run.png" width="430" alt="Cleanup screen after a dry run: the build cache is selected, the estimate is 32 MB, and a target that could not be fully checked is blocked"> |
+
+<sub>Real Acarí windows on Linux, rendered by the visual tests with sample files. The interface is in Portuguese.</sub>
+
+## What it is for
+
+- **Finding where the space went**, with `acari guide` or the desktop treemap.
+- **Clearing developer caches**: Cargo, Go, npm, Xcode, Docker, Android and [many others](#developer-apple--app-caches).
+- **Removing project leftovers** such as `node_modules`, `target` and `build` from your projects.
+- **Keeping a build machine healthy**: `acari ensure --free 20GiB --apply` cleans in order and stops once the goal is met.
+
+## What it solves
+
+Developer tools leave gigabytes behind in folders that are hard to find and risky to delete by hand.
+Acarí knows those folders and is careful with them:
+
+- **Preview first.** `acari clean` only removes files when you add `--apply`.
+- **Files in use stay.** `clean` and `ensure` confirm that nothing has the files open before removing them.
+- **Docker cleans Docker.** Acarí calls Docker's own commands and never deletes its storage directories.
+- **It tells you when it is unsure.** A target that could not be fully checked is blocked, and skipped paths are reported.
 
 ## 🤔 Why "Acarí"?
 
